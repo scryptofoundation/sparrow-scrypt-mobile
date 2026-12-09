@@ -6,6 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -49,8 +52,16 @@ class HttpEndpoint(
      * they then ride the kept connection like a GET, and a kept connection that died before any answer byte is retried
      * once on a new one. False (Esplora's broadcast, the indexers) keeps a POST on a fresh connection, never resent.
      */
-    private val reusePosts: Boolean = false
+    private val reusePosts: Boolean = false,
+    /**
+     * A Scrypto stack's access key, for a "Your own" server it was entered for: sent once (a header, never the path) for
+     * a session ticket, and the ticket after that. Null for every other server.
+     */
+    accessKey: String? = null,
+    /** TLS socket factory for the CA-checked connection; null means the platform default. For tests. */
+    private val tlsFactory: SSLSocketFactory? = null
 ) {
+    private val accessKey: String? = accessKey?.trim()?.takeIf { it.isNotEmpty() }
     /** [headers] are keyed by lowercase name; [bytes] is the body as sent, [body] as text. */
     class Response(val status: Int, val bytes: ByteArray, val headers: Map<String, String> = emptyMap()) {
         constructor(status: Int, body: String, headers: Map<String, String> = emptyMap()) : this(status, body.encodeToByteArray(), headers)
@@ -132,20 +143,77 @@ class HttpEndpoint(
         if(conn === c) conn = null
     }
 
+    /**
+     * One request. To a stack with a key it carries the session ticket; a ticket the stack refuses (401, which nginx
+     * answers before the request reaches the service, so a resend is safe) is renewed once and the request sent once
+     * more, never in a loop. Without a key, the stack's own 401 is said as needing a key.
+     */
     private suspend fun request(method: String, path: String, body: String?, accept: String = "*/*", contentType: String = "text/plain",
-                                deadline: Deadline? = null): Response = lock.withLock {
+                                deadline: Deadline? = null): Response {
+        if(accessKey == null) {
+            val r = send(method, prefix + path, body, accept, contentType, deadline, emptyMap())
+            if(r.status == 401 && stackRefusal(r)) throw AccessKeyException(AccessKeyException.NEEDS_KEY)
+            return r
+        }
+        //https here is always CA-checked with the hostname; plain http only to an onion
+        if(!StackAccessKeys.safeToSend(host, tls, viaProxy = proxy != null)) throw AccessKeyException(AccessKeyException.UNVERIFIED)
+        val sent = ticket(refused = null)
+        val first = send(method, prefix + path, body, accept, contentType, deadline, ticketHeader(sent))
+        if(first.status != 401) return first
+        //sent without a ticket (not a stack, or an open one): only the stack's own words mean a key is needed now
+        if(sent.isEmpty() && !stackRefusal(first)) return first
+        val second = send(method, prefix + path, body, accept, contentType, deadline, ticketHeader(ticket(refused = sent)))
+        if(second.status == 401) throw AccessKeyException(AccessKeyException.NEEDS_KEY)
+        return second
+    }
+
+    private fun ticketHeader(ticket: String): Map<String, String> = if(ticket.isEmpty()) emptyMap() else mapOf("X-Stack-Ticket" to ticket)
+
+    /**
+     * The cached ticket for this server, or a new one from the stack's /stack/auth when there is none or the cached one is
+     * still [refused] (another caller that was refused with the same ticket may have renewed it already: that one is used).
+     */
+    private suspend fun ticket(refused: String?): String {
+        val key = requireNotNull(accessKey)
+        return TICKET_LOCK.withLock {
+            TICKETS[origin]?.takeIf { it != refused }?.let { return@withLock it }
+            val r = send("POST", "/stack/auth", "", "application/json", "application/json", null, mapOf("X-Access-Key" to key))
+            if(r.status == 403 || r.status == 401) {
+                TICKETS.remove(origin)
+                throw AccessKeyException(AccessKeyException.NOT_ACCEPTED)
+            }
+            //no /stack/auth: not a stack (plain ord), so the key is not sent and requests go without a ticket
+            if(r.status == 404 || r.status == 405) return@withLock "".also { TICKETS[origin] = it }
+            if(r.status != 200) throw IOException("$url answered HTTP ${r.status} to the access key")
+            val ticket = runCatching {
+                (Json.parseToJsonElement(r.body).jsonObject["ticket"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            }.getOrElse { throw IOException("$url gave an answer to the access key that cannot be read") }
+            (ticket ?: "").also { TICKETS[origin] = it }
+        }
+    }
+
+    /** Whether a 401 is a stack's own refusal (its fixed error words), not some other server's. */
+    private fun stackRefusal(r: Response): Boolean = runCatching {
+        val said = (Json.parseToJsonElement(r.body).jsonObject["error"] as? JsonPrimitive)?.content
+        said == "access_key_required" || said == "ticket_expired"
+    }.getOrDefault(false)
+
+    private val origin: String = "${uri.scheme}://${host.lowercase()}:$port"
+
+    private suspend fun send(method: String, fullPath: String, body: String?, accept: String, contentType: String,
+                             deadline: Deadline?, headers: Map<String, String>): Response = lock.withLock {
         withContext(Dispatchers.IO) {
             NetworkPolicy.check(label)
             refuseUnusable()
             //a broadcast goes on a fresh connection: a kept one may have died while idle, and a POST is never retried
             if(method != "GET" && !reusePosts) close()
             try {
-                exchange(method, path, body, accept, contentType, limit(deadline))
+                exchange(method, fullPath, body, accept, contentType, limit(deadline), headers)
             } catch(e: StaleConnection) {
                 NetworkPolicy.check(label)
                 refuseUnusable()
                 //measured again: the first try may have used most of it
-                exchange(method, path, body, accept, contentType, limit(deadline))
+                exchange(method, fullPath, body, accept, contentType, limit(deadline), headers)
             }
         }
     }
@@ -172,7 +240,7 @@ class HttpEndpoint(
             raw.connect(endpoint, connectTimeoutMs)
             raw.soTimeout = connectTimeoutMs
             val socket = if(tls) {
-                ((SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(raw, host, port, true) as SSLSocket).also { s ->
+                ((tlsFactory ?: SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(raw, host, port, true) as SSLSocket).also { s ->
                     s.sslParameters = s.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                     s.startHandshake()
                 }
@@ -185,7 +253,8 @@ class HttpEndpoint(
         }
     }
 
-    private fun exchange(method: String, path: String, body: String?, accept: String, contentType: String, limitMs: Int?): Response {
+    private fun exchange(method: String, fullPath: String, body: String?, accept: String, contentType: String, limitMs: Int?,
+                         headers: Map<String, String>): Response {
         val started = System.nanoTime()
         //At least 1 ms: a socket timeout of 0 would wait forever
         val readTimeoutMs = if(limitMs == null) timeoutMs else limitMs.coerceIn(1, timeoutMs)
@@ -224,10 +293,14 @@ class HttpEndpoint(
             val payload = body?.encodeToByteArray()
             val hostHeader = if((tls && port == 443) || (!tls && port == 80)) host else "$host:$port"
             val head = buildString {
-                append("$method $prefix$path HTTP/1.1\r\n")
+                append("$method $fullPath HTTP/1.1\r\n")
                 append("Host: $hostHeader\r\n")
                 append("User-Agent: sparrow-ltc-mobile\r\n")
                 append("Accept: $accept\r\n")
+                for((name, value) in headers) {
+                    //never a line break in a header: a value that has one is not sent at all
+                    if(name.none { it == '\r' || it == '\n' } && value.none { it == '\r' || it == '\n' }) append("$name: $value\r\n")
+                }
                 append("Connection: keep-alive\r\n")
                 if(payload != null) {
                     append("Content-Type: $contentType\r\n")
@@ -260,7 +333,7 @@ class HttpEndpoint(
             if(expired.get()) c?.let { drop(it) }
             timingLog?.let { log ->
                 val end = System.nanoTime()
-                log("$method ${route(path)} $status ${if(kept != null) "reused" else "open=${(opened - started) / 1_000_000}"} " +
+                log("$method ${route(fullPath)} $status ${if(kept != null) "reused" else "open=${(opened - started) / 1_000_000}"} " +
                     "response=${(end - opened) / 1_000_000} total=${(end - started) / 1_000_000}")
             }
         }
@@ -376,6 +449,14 @@ class HttpEndpoint(
     }
 
     companion object {
+        //Session tickets by server (scheme, host, port), shared by every endpoint of that server; "" means the stack is
+        //open or the server is not a stack
+        private val TICKETS = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val TICKET_LOCK = Mutex()
+
+        /** Drops every cached ticket, so the next request unlocks with the key as it is now (a changed key, tests). */
+        fun forgetTickets() = TICKETS.clear()
+
         /**
          * Debug builds set this to time each request; addresses, txids, outpoints and inscription ids are blanked from the route
          * so the log names no wallet.

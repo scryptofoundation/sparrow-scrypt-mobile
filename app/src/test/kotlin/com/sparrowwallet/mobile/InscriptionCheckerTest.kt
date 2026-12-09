@@ -303,7 +303,7 @@ class InscriptionCheckerTest {
         var opened = 0
         val open: suspend (String, Coin, Network, com.sparrowwallet.mobile.electrum.SocksProxy?) -> InscriptionIndexer =
             { _, _, _, _ -> opened++; FakeIndexer { error("asked") } }
-        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = null)
+        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = "builtin") //an older app's Built-in answer, nothing saved
         assertEquals(InscriptionSetting.BuiltIn, unanswered)
         for(setting in listOf(InscriptionSetting.BuiltIn, unanswered)) {
             val picked = openCheckIndexer(setting, Coin.LITECOIN, Network.MAINNET, null, airGapped = false, open = open)
@@ -342,7 +342,7 @@ class InscriptionCheckerTest {
         assertEquals(InscriptionCheck.Source.PUBLIC, public.source)
         val own = openCheckIndexer(InscriptionSetting.YourOwn("https://ord.example/"), Coin.LITECOIN, Network.MAINNET, null, airGapped = false, open = open)
         assertEquals(InscriptionCheck.Source.YOUR_OWN, own.source)
-        assertEquals(listOf("https://ordinalslite.com LITECOIN MAINNET $tor", "https://ord.example LITECOIN MAINNET null"), seen)
+        assertEquals(listOf("https://ordliteverse.com LITECOIN MAINNET $tor", "https://ord.example LITECOIN MAINNET null"), seen)
         //a failed open (wrong chain, unsupported kind, plain http through the proxy) is an unreachable indexer, not an error
         for(failure in listOf(IndexerException("Inscriptions server is for another chain"), IOException("refused"), IllegalArgumentException("bad"))) {
             val failed = openCheckIndexer(InscriptionSetting.Public, Coin.LITECOIN, Network.MAINNET, null, airGapped = false) { _, _, _, _ -> throw failure }
@@ -1143,7 +1143,7 @@ class InscriptionCheckerTest {
         val open: suspend (String, Coin, Network, com.sparrowwallet.mobile.electrum.SocksProxy?) -> InscriptionIndexer =
             { url, _, _, proxy -> opened.add("$url $proxy"); FakeIndexer { asked -> asked.associateWith { nothing(it) } }.also { made.add(it) } }
         val readers = IndexerReaders()
-        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = null)
+        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = "builtin") //an older app's Built-in answer, nothing saved
         for((setting, airGapped) in listOf(InscriptionSetting.BuiltIn to false, unanswered to false, InscriptionSetting.Public to true)) {
             val rows = checkWithIndexer(checker(newDir(), CheckerCipher()), wallet, Coin.LITECOIN, Network.MAINNET, chain, listed, setting,
                 tor, airGapped, readers, open = open)
@@ -1152,7 +1152,7 @@ class InscriptionCheckerTest {
         assertTrue(opened.isEmpty())
         val rows = checkWithIndexer(checker(newDir(), CheckerCipher()), wallet, Coin.LITECOIN, Network.MAINNET, chain, listed,
             InscriptionSetting.Public, tor, airGapped = false, readers = readers, open = open)
-        assertEquals(listOf("https://ordinalslite.com $tor"), opened)
+        assertEquals(listOf("https://ordliteverse.com $tor"), opened)
         assertEquals(InscriptionCheck.Source.PUBLIC, rows.getValue("$a:0").source)
         assertEquals(1 to 7, rows.getValue("$a:0").let { it.chain to it.index })
         assertTrue(made.single().closed, "closed after the run")

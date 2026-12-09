@@ -2,7 +2,13 @@ module github.com/sparrow-ltc/mobile/mwebd
 
 go 1.25.0
 
-require github.com/ltcmweb/mwebd v0.1.19
+require (
+	github.com/ltcmweb/mwebd v0.1.19
+	golang.org/x/net v0.56.0
+)
+
+// Patched copy: resolves names through the proxy. See mwebd/README-sparrow-scrypt.md
+replace github.com/ltcmweb/mwebd => ./mwebd
 
 require (
 	github.com/Microsoft/go-winio v0.6.2 // indirect
@@ -43,7 +49,6 @@ require (
 	golang.org/x/exp v0.0.0-20231110203233-9a3e6036ecaa // indirect
 	golang.org/x/mobile v0.0.0-20260611195102-4dd8f1dbf5d2 // indirect
 	golang.org/x/mod v0.37.0 // indirect
-	golang.org/x/net v0.56.0 // indirect
 	golang.org/x/sync v0.21.0 // indirect
 	golang.org/x/sys v0.46.0 // indirect
 	golang.org/x/text v0.38.0 // indirect

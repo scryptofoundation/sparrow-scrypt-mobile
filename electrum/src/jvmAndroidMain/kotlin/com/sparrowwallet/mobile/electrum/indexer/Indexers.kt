@@ -17,10 +17,11 @@ object Indexers {
 
     private const val NINTONDO_DOMAIN = ".nintondo.io"
 
-    //ordinalslite.com indexes Litecoin mainnet only; Nintondo's doge testnet answered with 502s, so it is left out.
+    //ordliteverse.com (Litescribe's ord-litecoin server) indexes Litecoin mainnet only; ordinalslite.com has refused the
+    //apps with HTTP 403 since November 2026. Nintondo's doge testnet answered with 502s, so it is left out.
     //Junkcoin and Luckycoin have no public indexer, and no Dingocoin coin carries an NFT.
     private val PUBLIC = mapOf(
-        Coin.LITECOIN to mapOf(Network.MAINNET to "https://ordinalslite.com"),
+        Coin.LITECOIN to mapOf(Network.MAINNET to "https://ordliteverse.com"),
         Coin.BELLSCOIN to mapOf(Network.MAINNET to "https://bells-mainnet-api.nintondo.io", Network.TESTNET to "https://bells-testnet-api.nintondo.io"),
         Coin.DOGECOIN to mapOf(Network.MAINNET to "https://doge-mainnet-api.nintondo.io"),
         Coin.PEPECOIN to mapOf(Network.MAINNET to "https://pepe-mainnet-api.nintondo.io", Network.TESTNET to "https://pepe-testnet-api.nintondo.io")

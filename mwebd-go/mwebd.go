@@ -3,7 +3,11 @@
 // gRPC to it on localhost, exactly like the desktop does through libmweb.
 package mwebd
 
-import "github.com/ltcmweb/mwebd"
+import (
+	"strings"
+
+	"github.com/ltcmweb/mwebd"
+)
 
 // Server is a running mwebd instance serving gRPC on localhost.
 type Server struct {
@@ -12,13 +16,13 @@ type Server struct {
 }
 
 // Start launches mwebd for the given chain ("mainnet"/"testnet") with its database
-// in dataDir, optionally routing peer connections through a SOCKS5 proxy
-// ("host:port", empty for none). Returns the localhost gRPC port via Port().
+// in dataDir, optionally routing peer connections and name lookups through a SOCKS5
+// proxy ("host:port", empty for none). Returns the localhost gRPC port via Port().
 func Start(chain, dataDir, proxy string) (*Server, error) {
 	server, err := mwebd.NewServer2(&mwebd.ServerArgs{
 		Chain:     chain,
 		DataDir:   dataDir,
-		ProxyAddr: proxy,
+		ProxyAddr: proxyURL(proxy),
 	})
 	if err != nil {
 		return nil, err
@@ -28,6 +32,15 @@ func Start(chain, dataDir, proxy string) (*Server, error) {
 		return nil, err
 	}
 	return &Server{inner: server, port: port}, nil
+}
+
+// proxyURL gives mwebd the proxy as the URL it expects. A bare "host:port" is not a
+// URL, and mwebd refused to start with one.
+func proxyURL(proxy string) string {
+	if proxy == "" || strings.Contains(proxy, "://") {
+		return proxy
+	}
+	return "socks5://" + proxy
 }
 
 // Port is the localhost gRPC port the daemon is listening on.

@@ -21,8 +21,8 @@ import java.net.URI
 
 /**
  * Where a coin's inscription checks go, per coin and network like desktop: the coin's public indexer, the user's own,
- * or Built-in (on-chain only, no indexer). An indexer sees the coins it is asked about, so with nothing saved no
- * indexer is asked until the one-time notice ([InscriptionNotice]) is answered.
+ * or Built-in (on-chain only, no indexer). With nothing saved a coin uses its public indexer where it has one, as on
+ * desktop; which server each feature asks is listed on the Server screen ([serversInUse]).
  */
 sealed interface InscriptionSetting {
     /** The indexer to ask, or null on Built-in or when the coin has no public indexer on this network. */
@@ -58,12 +58,11 @@ sealed interface InscriptionSetting {
         /**
          * A saved value, for a coin and network that has a public indexer ([hasPublic]) or not. Anything unreadable
          * (a Your own URL that [checkYourOwnUrl] refuses included) reads as Built-in; a saved "public" where no public
-         * indexer exists does too. With nothing saved (absent, or the old "off"), [defaultChoice] (the notice's answer,
-         * null until answered) decides: "public" gives Public where one exists, anything else Built-in, so no indexer
-         * is asked before the notice is answered.
+         * indexer exists does too. With nothing saved (absent, or the old "off") it is Public where one exists, unless
+         * [defaultChoice] is "builtin": an older app asked once which to use, and that answer still stands.
          */
         fun parse(stored: String?, hasPublic: Boolean, defaultChoice: String?): InscriptionSetting = when {
-            !isSaved(stored) -> if(defaultChoice == PUBLIC && hasPublic) Public else BuiltIn
+            !isSaved(stored) -> if(hasPublic && defaultChoice != BUILT_IN) Public else BuiltIn
             stored == PUBLIC -> if(hasPublic) Public else BuiltIn
             stored!!.startsWith(CUSTOM_PREFIX) -> yourOwnSetting(stored.removePrefix(CUSTOM_PREFIX)) ?: BuiltIn
             else -> BuiltIn
@@ -72,8 +71,8 @@ sealed interface InscriptionSetting {
 }
 
 /**
- * The stored inscription settings: one per coin and network (`inscriptions.<coin>.<network>`), and the notice's answer
- * (`inscriptions.default`, "public" or "builtin", absent until answered) for coins with nothing saved.
+ * The stored inscription settings: one per coin and network (`inscriptions.<coin>.<network>`), and the answer an older
+ * app's one-time question left (`inscriptions.default`), which still decides for coins with nothing saved.
  */
 internal class InscriptionPrefs(
     private val prefs: SharedPreferences,
@@ -92,23 +91,9 @@ internal class InscriptionPrefs(
         changed()
     }
 
-    /** The notice's answer, or null until it is answered (an unknown value counts as unanswered). */
+    /** What an older app's one-time question was answered with ("public" or "builtin"), or null. Read only: it is no longer asked. */
     fun defaultChoice(): String? =
         prefs.getString(DEFAULT_KEY, null)?.takeIf { it == InscriptionSetting.PUBLIC || it == InscriptionSetting.BUILT_IN }
-
-    fun saveDefaultChoice(choice: String) {
-        require(choice == InscriptionSetting.PUBLIC || choice == InscriptionSetting.BUILT_IN) { "Unknown choice $choice" }
-        prefs.edit().putString(DEFAULT_KEY, choice).apply()
-        changed()
-    }
-
-    /**
-     * Whether Home shows the one-time notice for this coin and network: not [airGapped] (the app-wide mode unless
-     * given), nothing saved for it (a stored old "off" counts as nothing), a public indexer exists for it, and the
-     * notice has not been answered (for any coin).
-     */
-    fun noticeDue(coin: Coin, network: Network, airGapped: Boolean = NetworkPolicy.blocked): Boolean =
-        !airGapped && !InscriptionSetting.isSaved(stored(coin, network)) && hasPublic(coin, network) && defaultChoice() == null
 
     companion object {
         const val DEFAULT_KEY = "inscriptions.default"
@@ -117,23 +102,36 @@ internal class InscriptionPrefs(
     }
 }
 
-/** The one-time notice on Home before any public indexer is asked; exact copy. */
-object InscriptionNotice {
-    const val TITLE = "Inscription checks"
-    const val USE_PUBLIC = "Use the public indexer"
-    const val USE_BUILT_IN = "Use Built-in instead"
+/** The public indexer's host for the coin and network, or null when it has none. */
+fun publicIndexerHost(coin: Coin, network: Network): String? = Indexers.publicUrl(coin, network)?.let(::indexerHost)
 
-    fun body(host: String): String =
-        "Sparrow can ask a public indexer ($host) which of this wallet's coins carry inscriptions or runes. That tells " +
-            "the indexer which coins are yours. It goes through your Tor proxy when one is set. You can check on-chain " +
-            "only instead: that is slower and cannot see runes. Your answer applies to every coin. You can change it " +
-            "for each coin under Server."
-
-    /** The public indexer's host for the coin and network, or null when it has none. */
-    fun host(coin: Coin, network: Network): String? = Indexers.publicUrl(coin, network)?.let(::indexerHost)
-
-    /** The value saved as the default choice for each button. */
-    fun choice(usePublic: Boolean): String = if(usePublic) InscriptionSetting.PUBLIC else InscriptionSetting.BUILT_IN
+/**
+ * Which server each feature of a coin asks, as the settings stand: the plain answer to "who does this app talk to",
+ * shown on the Server screen. [walletHost] is the wallet server's host (null when none is set), [ownServer] whether the
+ * user entered it, [explorerHost] where transaction links open, [proxy] whether a proxy is set for the coin.
+ */
+fun serversInUse(coin: Coin, network: Network, walletHost: String?, ownServer: Boolean, checks: InscriptionSetting,
+                 explorerHost: String?, proxy: Boolean, airGapped: Boolean): List<Pair<String, String>> {
+    if(airGapped) return listOf("Air-gapped" to "No server is contacted")
+    val rows = ArrayList<Pair<String, String>>()
+    rows.add("Wallet history and sending" to (walletHost?.let { "$it (" + (if(ownServer) "your own server" else "public server") + ")" } ?: "None set"))
+    val indexer = checks.url(coin, network)
+    rows.add("Inscriptions and runes" to when {
+        indexer == null -> "No server: checked on-chain through the wallet server"
+        checks == InscriptionSetting.Public -> indexerHost(indexer) + " (public indexer)"
+        else -> indexerHost(indexer) + " (your own indexer)"
+    })
+    if(coin == Coin.LITECOIN) {
+        rows.add("Private (MWEB) coins" to "Litecoin network peers, read by the app's own MWEB client")
+        if(network != Network.MAINNET) {
+            val litVm = com.sparrowwallet.mobile.electrum.litvm.LitVmNetwork.LITEFORGE_TESTNET
+            rows.add("LitVM (test mode)" to indexerHost(litVm.rpcUrl) + ", " + indexerHost(litVm.explorerUrl))
+        }
+    }
+    rows.add("Prices" to "api.coingecko.com")
+    rows.add("Block explorer links" to (explorerHost?.let { "$it (opens in your browser)" } ?: "None"))
+    if(proxy) rows.add("Route" to "The wallet server, inscription checks, prices, MWEB and LitVM go through the proxy you have set")
+    return rows
 }
 
 /** An indexer URL's host name, or the URL itself when it has none. */
@@ -494,6 +492,9 @@ internal class IndexerReaders(
 /** The coin's server proxy, which indexer requests take too; null when none is set. */
 fun indexerProxy(server: WalletRepository.ServerSettings?): SocksProxy? =
     server?.takeIf { it.useProxy }?.let { SocksProxy(it.proxyHost, it.proxyPort) }
+
+/** The proxy for a coin's prices, given its settings per network in order of preference: the first one that sets a proxy. */
+fun priceProxy(settings: List<WalletRepository.ServerSettings?>): SocksProxy? = settings.firstNotNullOfOrNull(::indexerProxy)
 
 /**
  * Send's decision for each of the [ready] coins (outpoint to coin): the effective [setting]'s indexer asked once through

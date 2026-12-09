@@ -16,7 +16,7 @@ import java.util.Locale
 class IndexerException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /**
- * Reads an ord 0.20 server (ord-litecoin, as at ordinalslite.com), like the desktop's Ord020Dialect: GET /status,
+ * Reads an ord 0.20 server (ord-litecoin, as at ordliteverse.com), like the desktop's Ord020Dialect: GET /status,
  * POST /outputs in batches of 100 (falling back to GET /output/{outpoint} each on servers without the batch route),
  * GET /inscription/{id}. Requests go through [HttpEndpoint], so they take the coin's proxy, cap the body, and stop in
  * air-gapped mode. A 429 throws [RateLimitedException] at once and is never waited out; any other answer but 200
@@ -30,7 +30,9 @@ class OrdIndexer internal constructor(baseUrl: String, proxy: SocksProxy?, priva
         refusePlainHttpThroughProxy(baseUrl, proxy)
     }
 
-    private val http = HttpEndpoint(baseUrl, proxy, label = LABEL, usable = { !closed })
+    //A stack's access key goes only to the host it was entered for (see StackAccessKeys)
+    private val http = HttpEndpoint(baseUrl, proxy, label = LABEL, usable = { !closed },
+        accessKey = com.sparrowwallet.mobile.electrum.StackAccessKeys.forHost(runCatching { URI(baseUrl.trim()).host }.getOrNull()))
     @Volatile private var known: IndexerStatus? = null
     /** Set by [close]: every later call is refused before any request (see [refuseClosed]). */
     @Volatile private var closed = false

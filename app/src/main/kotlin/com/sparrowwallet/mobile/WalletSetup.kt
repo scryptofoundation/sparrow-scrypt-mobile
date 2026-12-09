@@ -1,12 +1,22 @@
 package com.sparrowwallet.mobile
 
 import com.sparrowwallet.mobile.crypto.ChainParams
+import com.sparrowwallet.mobile.crypto.Bip39
 import com.sparrowwallet.mobile.crypto.Coin
 import com.sparrowwallet.mobile.crypto.Network
 import com.sparrowwallet.mobile.crypto.ScriptType
 
 /** What creating or restoring a wallet may choose for each coin. */
 object WalletSetup {
+    /** Seed lengths offered for a new wallet, the default first. */
+    val seedWordCounts = listOf(12, 24)
+
+    /** A new BIP39 seed of [words] words: 128 bits of entropy for 12, 256 for 24. */
+    fun newMnemonic(words: Int): String {
+        require(words in seedWordCounts) { "A new seed has 12 or 24 words" }
+        return Bip39.entropyToMnemonic(ByteArray(words * 4 / 3).also { java.security.SecureRandom().nextBytes(it) })
+    }
+
     /** Script types the coin offers on the network, its default first, Taproot last and only where it is active. */
     fun scriptTypes(coin: Coin, network: Network): List<ScriptType> {
         val base = if(coin.segwit) listOf(ScriptType.P2WPKH, ScriptType.P2SH_P2WPKH, ScriptType.P2PKH) else listOf(ScriptType.P2PKH)

@@ -30,7 +30,7 @@ import kotlin.test.assertTrue
 /**
  * Opt-in (LIVE_TRACE=1), read only: the phone's own trace, with no indexer, against inscriptions that exist now on
  * Bellscoin and Pepecoin mainnet (Esplora backends, Nintondo indexers) and Litecoin mainnet (Electrum backend,
- * ordinalslite). The outpoints are looked up from the public indexers at test time (a recent inscription's current
+ * ordliteverse). The outpoints are looked up from the public indexers at test time (a recent inscription's current
  * location), so nothing is hard-coded that may move. Junkcoin has no public indexer: its leg traces a recent mined coin
  * and reports what comes back. Each Esplora leg also reports whether the server's block listing carries fees. A 429 or
  * an unreachable public server skips the case with a message: it says nothing about the port. Nothing is written to any

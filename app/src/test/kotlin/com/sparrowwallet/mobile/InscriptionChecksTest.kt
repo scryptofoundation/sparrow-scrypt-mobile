@@ -366,7 +366,7 @@ class InscriptionChecksTest {
         var opened = 0
         val readers = IndexerReaders { _, _, _, _ -> opened++; SendIndexer { error("asked") } }
         val a = clean.outpoint
-        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = null)
+        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = "builtin") //an older app's Built-in answer, nothing saved
         for(setting in listOf(InscriptionSetting.BuiltIn, unanswered)) {
             val answers = readers.answers(setting, Coin.LITECOIN, Network.MAINNET, null, listOf(utxo(a)), airGapped = false)
             assertNull(answers.of(a))
@@ -714,7 +714,7 @@ class InscriptionChecksTest {
         val a = clean.outpoint
         var opens = 0
         val readers = IndexerReaders { _, _, _, _ -> opens++; SendIndexer { error("asked") } }
-        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = null)
+        val unanswered = InscriptionSetting.parse(null, hasPublic = true, defaultChoice = "builtin") //an older app's Built-in answer, nothing saved
         assertEquals(CoinState.HELD, send(readers, InscriptionSetting.BuiltIn, Coin.LITECOIN, ready(a), null).state(a))
         assertEquals(CoinState.HELD, send(readers, unanswered, Coin.LITECOIN, ready(a), null).state(a))
         assertEquals(CoinState.HELD, send(readers, InscriptionSetting.Public, Coin.LITECOIN, ready(a), null, airGapped = true).state(a))
@@ -736,7 +736,7 @@ class InscriptionChecksTest {
         assertNull(indexerProxy(null))
     }
 
-    /** Review finding 8: saving the inscription setting, the notice's answer or a coin's server settings clears the readers. */
+    /** Review finding 8: saving the inscription setting or a coin's server settings clears the readers. */
     @Test
     fun settingChangesClearTheReaders(): Unit = runBlocking {
         val a = clean.outpoint
@@ -748,14 +748,11 @@ class InscriptionChecksTest {
         prefs.save(Coin.LITECOIN, Network.MAINNET, InscriptionSetting.BuiltIn)
         assertTrue(made.last().closed, "inscription setting")
         open()
-        prefs.saveDefaultChoice(InscriptionSetting.PUBLIC)
-        assertTrue(made.last().closed, "notice answer")
-        open()
         val raw = FakePrefs()
         writeServerSettings(raw, Coin.LITECOIN, Network.MAINNET, WalletRepository.ServerSettings("h", 1, true, false, true, "127.0.0.1", 9050)) { readers.clear() }
         assertTrue(made.last().closed, "server settings")
         assertEquals(true, raw.getBoolean("${ServerKeys.prefix(Coin.LITECOIN, Network.MAINNET)}.useProxy", false))
-        assertEquals(3, made.size)
+        assertEquals(2, made.size)
     }
 
     /**

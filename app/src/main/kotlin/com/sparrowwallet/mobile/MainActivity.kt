@@ -956,6 +956,7 @@ private fun SaveWalletScreen(
     var network by remember { mutableStateOf(Network.MAINNET) }
     var scriptType by remember { mutableStateOf(ScriptType.P2WPKH) }
     var phrase by remember { mutableStateOf(mnemonic) }
+    var words by remember { mutableStateOf(WalletSetup.seedWordCounts.first()) }
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -990,6 +991,9 @@ private fun SaveWalletScreen(
                 )
             }
         } else {
+            RadioList(WalletSetup.seedWordCounts, words, { "$it words" }) {
+                if(it != words) { words = it; phrase = repo.createNewMnemonic(it) }
+            }
             Card(modifier = Modifier.fillMaxWidth()) {
                 Text(phrase, modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
             }
@@ -1214,6 +1218,22 @@ private fun TxDetailScreen(tx: TxInfo, coin: Coin, network: Network, onSaveLabel
 }
 
 /**
+ * Waits out a wallet's first private coin scan: every [intervalMs] it runs [refreshPrivate], the private layer's refresh
+ * alone, until the scan is [complete] or [maxPolls] rounds have passed. A round is skipped while a full refresh is
+ * running ([busy]). The public layer is not synced again here: its sync takes about a minute on a public server, and
+ * repeating it every round kept the status on "Syncing" for the whole scan.
+ */
+internal suspend fun awaitFirstPrivateScan(complete: () -> Boolean, busy: () -> Boolean, maxPolls: Int = 120,
+                                           intervalMs: Long = 6_000, refreshPrivate: suspend () -> Unit) {
+    var polls = 0
+    while(polls++ < maxPolls) {
+        if(complete()) break
+        kotlinx.coroutines.delay(intervalMs)
+        if(!busy()) refreshPrivate()
+    }
+}
+
+/**
  * Syncs [other], a family member a Home also syncs ([WalletFamily.alsoSync]), with the account key [account] gives, then
  * starts its inscription check, as the Public layer's Home does after its own sync. Its result or failure is not shown;
  * its balance reaches the wallet list through its session unlock.
@@ -1268,31 +1288,6 @@ private fun HomeScreen(
         )
     }
     LaunchedEffect(Unit) { if(!gapped) usdNow = PriceService.currentUsd(repo.coin(data)) }
-    // the one-time notice before any public indexer is asked; until it is answered checks stay Built-in. Dismissing it
-    // saves nothing, so it shows again next time
-    val noticeHost = remember(data) {
-        if(repo.inscriptionNoticeDue(repo.coin(data), network)) InscriptionNotice.host(repo.coin(data), network) else null
-    }
-    var showNotice by androidx.compose.runtime.saveable.rememberSaveable(name) { mutableStateOf(noticeHost != null) }
-    if(showNotice && noticeHost != null) {
-        AlertDialog(
-            onDismissRequest = { showNotice = false },
-            title = { Text(InscriptionNotice.TITLE) },
-            text = { Text(InscriptionNotice.body(noticeHost)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    repo.saveInscriptionDefaultChoice(InscriptionNotice.choice(usePublic = true))
-                    showNotice = false
-                }) { Text(InscriptionNotice.USE_PUBLIC) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    repo.saveInscriptionDefaultChoice(InscriptionNotice.choice(usePublic = false))
-                    showNotice = false
-                }) { Text(InscriptionNotice.USE_BUILT_IN) }
-            }
-        )
-    }
     // the stored inscription checks are read off the main thread, so inscriptionChecks(data) can serve them from memory
     LaunchedEffect(data) { repo.loadInscriptionChecks(data) }
     // the inscription check's line, shown after the sync status while a check for this wallet runs, whoever started it
@@ -1318,6 +1313,18 @@ private fun HomeScreen(
         }.also { alsoAccounts[other] = it }
     }
 
+    // the public side's part of the status line as the last full refresh left it ("" = fine)
+    var publicState by remember(data) { mutableStateOf("") }
+
+    // The private side alone, for the rounds of its first coin scan: the public side is left as it was last synced.
+    suspend fun refreshPrivate() {
+        if(linkedData == null) return
+        val result = runCatching { repo.mwebSync(linkedData) }
+        result.onSuccess { privateSnap = it }
+        // a full refresh that started meanwhile owns the status line
+        if(!syncing) status = pairStatus(publicState, result.fold({ mwebStateText(it) }, { "unavailable: ${it.message}" }))
+    }
+
     // One wallet in two layers: refresh syncs the public side and the linked private
     // side together, and the status line reports both.
     fun refresh(checkAfter: Boolean = true) {
@@ -1334,8 +1341,9 @@ private fun HomeScreen(
                 val privateResult = privateJob?.await()
                 privateResult?.onSuccess { privateSnap = it }
 
+                publicState = publicResult.fold({ "" }, { "sync failed: ${it.message}" })
                 status = pairStatus(
-                    publicResult.fold({ "" }, { "sync failed: ${it.message}" }),
+                    publicState,
                     privateResult?.fold({ mwebStateText(it) }, { "unavailable: ${it.message}" })
                 )
                 if(checkAfter && publicResult.isSuccess) checkInscriptions()
@@ -1360,12 +1368,7 @@ private fun HomeScreen(
         if(!repo.snapshotFresh(data, maxAge) || !privateFresh || alsoSync.any { !repo.snapshotFresh(it, maxAge) }) refresh()
         if(linkedData != null && linkedData.scriptType == "MWEB") {
             // keep the combined balance filling in while the private coin scan runs
-            var polls = 0
-            while(polls++ < 120) {
-                if(privateSnap?.initialScanComplete == true) break
-                kotlinx.coroutines.delay(6_000)
-                if(!syncing) refresh(checkAfter = false) // the first sync's check covers the public coins
-            }
+            awaitFirstPrivateScan({ privateSnap?.initialScanComplete == true }, { syncing }) { refreshPrivate() }
         }
     }
 
@@ -1559,6 +1562,22 @@ private fun MwebHomeScreen(
     LaunchedEffect(Unit) { usdNow = PriceService.currentUsd(Coin.LITECOIN) }
     // the linked public wallet's account key, derived on its first sync and kept for its inscription check
     var linkedAccount by remember(linkedData) { mutableStateOf<HDKey?>(null) }
+    // the linked public side's part of the status line as the last full refresh left it (null = no public side, "" = fine)
+    var publicState by remember(data) { mutableStateOf(if(linkedData != null && linkedData.scriptType != "MWEB") "" else null) }
+
+    // This layer alone, for the rounds of its first coin scan: the public side is left as it was last synced.
+    suspend fun refreshPrivate() {
+        val privateState = try {
+            val snap = repo.mwebSync(data)
+            snapshot = snap
+            mwebStateText(snap)
+        } catch(t: Throwable) {
+            if(t is kotlinx.coroutines.CancellationException) throw t
+            "scanner error: ${t.message}"
+        }
+        // a full refresh that started meanwhile owns the status line
+        if(!syncing) status = pairStatus(publicState, privateState)
+    }
 
     fun refresh(checkAfter: Boolean = true) {
         syncing = true
@@ -1581,10 +1600,8 @@ private fun MwebHomeScreen(
                 }
                 val publicResult = publicJob?.await()
                 publicResult?.onSuccess { publicBalance = it.balance.confirmed to it.balance.unconfirmed }
-                status = pairStatus(
-                    publicResult?.fold({ "" }, { "sync failed: ${it.message}" }),
-                    privateState
-                )
+                publicState = publicResult?.fold({ "" }, { "sync failed: ${it.message}" })
+                status = pairStatus(publicState, privateState)
                 // as Home does after a public sync: the linked public wallet's inscription check, in the app's scope
                 if(checkAfter && publicResult?.isSuccess == true && linkedData != null) {
                     linkedAccount?.let { repo.startInscriptionCheck(linkedData, it) }
@@ -1600,13 +1617,8 @@ private fun MwebHomeScreen(
         val maxAge = repo.syncStore.intervalMinutes.takeIf { it > 0 }?.let { it * 60_000L } ?: 60_000L
         if(!(repo.mwebSnapshotFresh(data, maxAge) &&
                 repo.cachedMwebSnapshot(data)?.initialScanComplete == true)) refresh()
-        // the first coin scan streams results in — poll until it reports complete
-        var polls = 0
-        while(polls++ < 120) {
-            if(snapshot?.initialScanComplete == true) break
-            kotlinx.coroutines.delay(6_000)
-            if(!syncing) refresh(checkAfter = false) // the first sync's check covers the public coins
-        }
+        // the first coin scan streams results in: refresh this layer until it reports complete
+        awaitFirstPrivateScan({ snapshot?.initialScanComplete == true }, { syncing }) { refreshPrivate() }
     }
 
     ScreenColumn {
@@ -2743,6 +2755,31 @@ private fun ServerScreen(repo: WalletRepository, data: VaultData, onBack: () -> 
     // Public / Your own / Built-in; Public only where the coin has a public indexer
     var checks by remember { mutableStateOf(InscriptionChoice.of(savedChecks)) }
     var checksUrl by remember { mutableStateOf((savedChecks as? InscriptionSetting.YourOwn)?.customUrl ?: "") }
+    // a Scrypto stack's access keys, each belonging to the host typed above it: shown for that host, saved for that host
+    // the store is read (decrypted) once here, not on every keystroke in a host field; saves update this copy too
+    val storedKeys = remember { repo.accessKeys.all().toMutableMap() }
+    fun storedKey(host: String?): String = host?.trim()?.lowercase(java.util.Locale.ROOT)?.let { storedKeys[it] } ?: ""
+    var electrumKey by remember { mutableStateOf(storedKey(host)) }
+    var checksKey by remember { mutableStateOf(storedKey(urlHost(checksUrl))) }
+    // each field's key as it was loaded for its host: only a field changed since is saved (planAccessKeySave)
+    var electrumLoaded by remember { mutableStateOf(electrumKey) }
+    var checksLoaded by remember { mutableStateOf(checksKey) }
+    /** Saves the keys; returns the sentence to show instead, saving nothing, when a key would go over an unverified connection. */
+    fun saveKeys(): String? {
+        val electrumField = host.trim().takeIf { !esplora && it.isNotEmpty() }?.let { KeyField(it, electrumKey, electrumLoaded) }
+        val checksField = urlHost(checksUrl)?.takeIf { checks == InscriptionChoice.YOUR_OWN }?.let { KeyField(it, checksKey, checksLoaded) }
+        val plan = checkedAccessKeySave(electrumField, useTls && !selfSigned, checksField, checksUrl, useProxy)
+        plan.refusal?.let { return it }
+        for((h, k) in plan.writes) {
+            repo.accessKeys.set(h, k)
+            if(k.isEmpty()) storedKeys.remove(h) else storedKeys[h] = k
+        }
+        // a key changed for a host is a new key for its web services too
+        if(plan.writes.isNotEmpty()) com.sparrowwallet.mobile.electrum.HttpEndpoint.forgetTickets()
+        plan.electrum?.let { electrumKey = it.typed; electrumLoaded = it.loaded }
+        plan.indexer?.let { checksKey = it.typed; checksLoaded = it.loaded }
+        return null
+    }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
 
@@ -2771,12 +2808,16 @@ private fun ServerScreen(repo: WalletRepository, data: VaultData, onBack: () -> 
             OutlinedTextField(value = esploraUrl, onValueChange = { esploraUrl = it },
                 label = { Text("Esplora API URL (https://…/api)") }, modifier = Modifier.fillMaxWidth())
         } else {
-            OutlinedTextField(value = host, onValueChange = { host = it },
+            OutlinedTextField(value = host, onValueChange = { host = it; electrumKey = storedKey(it); electrumLoaded = electrumKey },
                 label = { Text("Host (.onion needs the Tor proxy below)") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
             LabeledSwitch("Use TLS", useTls) { useTls = it }
             LabeledSwitch("Accept self-signed certificate", selfSigned) { selfSigned = it }
+            OutlinedTextField(value = electrumKey, onValueChange = { electrumKey = it },
+                label = { Text("Access key (only if your server asks for one)") },
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                singleLine = true, modifier = Modifier.fillMaxWidth())
         }
         LabeledSwitch("Route through Tor / SOCKS5 proxy (Orbot)", useProxy) { useProxy = it }
         if(useProxy) {
@@ -2794,18 +2835,29 @@ private fun ServerScreen(repo: WalletRepository, data: VaultData, onBack: () -> 
             style = MaterialTheme.typography.bodySmall)
         RadioList(inscriptionChoices(publicIndexer), checks, { inscriptionChoiceLabel(it, publicIndexer) }) { checks = it }
         if(checks == InscriptionChoice.YOUR_OWN) {
-            OutlinedTextField(value = checksUrl, onValueChange = { checksUrl = it },
+            OutlinedTextField(value = checksUrl, onValueChange = { checksUrl = it; checksKey = storedKey(urlHost(it)); checksLoaded = checksKey },
                 label = { Text("Indexer URL (ord or Nintondo API)") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = checksKey, onValueChange = { checksKey = it },
+                label = { Text("Access key (only if your indexer asks for one)") },
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                singleLine = true, modifier = Modifier.fillMaxWidth())
         }
         status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
                     val s = current() ?: run { status = "Fix the server fields first"; return@OutlinedButton }
+                    // Test uses the key as typed for this one connection and stores nothing: a failed Test must not
+                    // replace or delete the key the saved server works with. The same safety rule as Save still applies.
+                    val electrumField = host.trim().takeIf { !esplora && it.isNotEmpty() }?.let { KeyField(it, electrumKey, electrumLoaded) }
+                    checkedAccessKeySave(electrumField, useTls && !selfSigned, null, checksUrl, useProxy).refusal?.let {
+                        status = it; return@OutlinedButton
+                    }
+                    val typedKey = if(esplora) null else electrumKey
                     busy = true; status = "Connecting…"
                     scope.launch {
                         status = try {
-                            "Connected: " + connectionSummary(repo.testConnection(s, coin, network))
+                            "Connected: " + connectionSummary(repo.testConnection(s, coin, network, accessKeyOverride = typedKey))
                         } catch(t: Throwable) {
                             "Connection failed: ${t.message}"
                         }
@@ -2831,6 +2883,7 @@ private fun ServerScreen(repo: WalletRepository, data: VaultData, onBack: () -> 
                     val proxy = s.takeIf { it.useProxy }?.let { com.sparrowwallet.mobile.electrum.SocksProxy(it.proxyHost, it.proxyPort) }
                     val shown = savedChecks
                     val shownProxy = savedProxy
+                    saveKeys()?.let { status = it; return@Button }
                     busy = true; status = "Saving…"
                     scope.launch {
                         try {
@@ -2856,6 +2909,12 @@ private fun ServerScreen(repo: WalletRepository, data: VaultData, onBack: () -> 
                 },
                 enabled = !busy, modifier = Modifier.weight(1f)
             ) { Text("Save") }
+        }
+        SectionLabel("Servers in use")
+        Text("Which server each feature asks for ${coin.displayName}, as saved.", style = MaterialTheme.typography.bodySmall)
+        for((feature, server) in serversInUse(coin, network, saved?.host, saved != null && PublicServers.forCoin(coin, network).none { it.host == saved.host },
+            savedChecks, Explorers.txUrl(coin, network, "")?.let(::indexerHost), saved?.useProxy == true, NetworkPolicy.blocked)) {
+            Text("$feature: $server", style = MaterialTheme.typography.bodySmall)
         }
         BackButton(onClick = onBack)
     }

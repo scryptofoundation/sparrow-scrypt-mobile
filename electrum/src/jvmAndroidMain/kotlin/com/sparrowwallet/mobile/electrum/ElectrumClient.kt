@@ -56,8 +56,12 @@ class ElectrumClient(
     private val allowSelfSigned: Boolean = false,
     private val timeoutMs: Int = 30_000,
     /** TLS socket factory for CA-checked connections; null means the platform default. For tests. */
-    private val tlsFactory: SSLSocketFactory? = null
+    private val tlsFactory: SSLSocketFactory? = null,
+    /** A Scrypto stack's access key, sent once as the connection's first line; only for a "Your own" server it was entered for. */
+    accessKey: String? = null
 ) {
+    private val accessKey: String? = accessKey?.trim()?.takeIf { it.isNotEmpty() }
+    @Volatile private var answeredBefore = false
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private var socket: Socket? = null
     private var reader: BufferedReader? = null
@@ -66,6 +70,10 @@ class ElectrumClient(
     private var release: () -> Unit = {}
 
     suspend fun connect() = withContext(Dispatchers.IO) {
+        //a key goes only over CA-checked TLS (with the hostname check below) or to an onion: refused before any socket
+        if(accessKey != null && !StackAccessKeys.safeToSend(host, useTls && !allowSelfSigned, viaProxy = proxy != null)) {
+            throw AccessKeyException(AccessKeyException.UNVERIFIED)
+        }
         NetworkPolicy.check("Electrum")
         val raw = if(proxy != null) {
             Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress(proxy.host, proxy.port)))
@@ -94,7 +102,45 @@ class ElectrumClient(
         socket = transport
         reader = BufferedReader(InputStreamReader(transport.getInputStream(), Charsets.UTF_8))
         writer = BufferedWriter(OutputStreamWriter(transport.getOutputStream(), Charsets.UTF_8))
+        accessKey?.let { key ->
+            try {
+                unlock(key)
+            } catch(e: Throwable) {
+                close()
+                throw e
+            }
+        }
     }
+
+    /**
+     * Sends the key as the first line and reads its one-line answer. A refusal throws [AccessKeyException]; a server that
+     * does not know the method (any plain Electrum server) answers an error and the connection carries on without it.
+     */
+    private fun unlock(key: String) {
+        val request = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", "stack-auth")
+            put("method", "stack.auth")
+            putJsonArray("params") { add(JsonPrimitive(key)) }
+        }
+        writer!!.apply {
+            write(json.encodeToString(JsonObject.serializer(), request))
+            write("\n")
+            flush()
+        }
+        val line = reader!!.readLine() ?: error("Connection closed by server")
+        when(errorCode(line)) {
+            -32052 -> throw AccessKeyException(AccessKeyException.NOT_ACCEPTED)
+            -32051 -> throw AccessKeyException(AccessKeyException.NEEDS_KEY)
+            -32053 -> error("Too many connections are using this access key")
+        }
+        answeredBefore = true
+    }
+
+    /** The JSON-RPC error code of one response line, or null when it is not an error object. */
+    private fun errorCode(line: String): Int? = runCatching {
+        ((json.parseToJsonElement(line).jsonObject["error"] as? JsonObject)?.get("code") as? JsonPrimitive)?.content?.toIntOrNull()
+    }.getOrNull()
 
     /** server.version handshake — returns [serverSoftware, protocolVersion]. */
     suspend fun serverVersion(clientName: String = "sparrow-ltc-mobile", protocol: String = "1.4"): List<String> {
@@ -176,6 +222,11 @@ class ElectrumClient(
 
         while(true) {
             val line = reader!!.readLine() ?: error("Connection closed by server")
+            //A stack's gatekeeper answers the first request of a connection without a key this way, then closes it
+            if(!answeredBefore) {
+                answeredBefore = true
+                if(errorCode(line) == -32051) throw AccessKeyException(AccessKeyException.NEEDS_KEY)
+            }
             val response = json.parseToJsonElement(line).jsonObject
             if(response["id"]?.jsonPrimitive?.int != id) continue // skip subscription notifications
             response["error"]?.let { e ->

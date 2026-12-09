@@ -26,7 +26,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * Opt-in (LIVE_INDEXER=1), read only: the phone's indexer readers against the public Litecoin (ord, ordinalslite) and
+ * Opt-in (LIVE_INDEXER=1), read only: the phone's indexer readers against the public Litecoin (ord, ordliteverse) and
  * Bellscoin (Nintondo) mainnet indexers, opened through [Indexers.open] so the chain checks run against the real servers.
  * For each: one output the indexer reports as inscribed and one with nothing on it, the inscription's details, and its
  * content read from the chain through the phone's own backend, compared with the indexer's type and length. Outputs and

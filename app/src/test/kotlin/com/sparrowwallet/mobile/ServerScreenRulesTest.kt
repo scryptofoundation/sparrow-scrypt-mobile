@@ -50,7 +50,7 @@ class ServerScreenRulesTest {
         assertEquals(listOf(InscriptionChoice.PUBLIC, InscriptionChoice.YOUR_OWN, InscriptionChoice.BUILT_IN), inscriptionChoices(ltc))
         assertEquals(listOf(InscriptionChoice.YOUR_OWN, InscriptionChoice.BUILT_IN),
             inscriptionChoices(Indexers.publicUrl(Coin.JUNKCOIN, Network.MAINNET)))
-        assertEquals("Public (ordinalslite.com)", inscriptionChoiceLabel(InscriptionChoice.PUBLIC, ltc))
+        assertEquals("Public (ordliteverse.com)", inscriptionChoiceLabel(InscriptionChoice.PUBLIC, ltc))
         assertEquals("Public (doge-mainnet-api.nintondo.io)",
             inscriptionChoiceLabel(InscriptionChoice.PUBLIC, Indexers.publicUrl(Coin.DOGECOIN, Network.MAINNET)))
         assertEquals("Your own", inscriptionChoiceLabel(InscriptionChoice.YOUR_OWN, ltc))

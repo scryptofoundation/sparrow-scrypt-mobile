@@ -10,6 +10,18 @@ import kotlin.test.assertTrue
 
 class WalletSetupTest {
     @Test
+    fun newSeedsHaveTheChosenLength() {
+        assertEquals(listOf(12, 24), WalletSetup.seedWordCounts)
+        for(words in WalletSetup.seedWordCounts) {
+            val mnemonic = WalletSetup.newMnemonic(words)
+            assertEquals(words, mnemonic.split(" ").size)
+            assertTrue(com.sparrowwallet.mobile.crypto.Bip39.isValid(mnemonic))
+        }
+        assertFalse(WalletSetup.newMnemonic(24) == WalletSetup.newMnemonic(24))
+        assertTrue(runCatching { WalletSetup.newMnemonic(18) }.isFailure)
+    }
+
+    @Test
     fun scriptTypesFollowSegwit() {
         assertEquals(listOf(ScriptType.P2PKH), WalletSetup.scriptTypes(Coin.DOGECOIN, Network.MAINNET))
         assertEquals(ScriptType.P2WPKH, WalletSetup.scriptTypes(Coin.BELLSCOIN, Network.MAINNET).first())

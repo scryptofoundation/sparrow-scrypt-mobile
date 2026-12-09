@@ -7,12 +7,15 @@ import kotlinx.serialization.json.Json
 import com.sparrowwallet.mobile.crypto.Coin
 import android.content.Context
 import com.sparrowwallet.mobile.crypto.NetworkPolicy
+import com.sparrowwallet.mobile.electrum.HttpEndpoint
+import com.sparrowwallet.mobile.electrum.SocksProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -23,7 +26,7 @@ import java.util.TimeZone
  * USD prices per coin from CoinGecko (no API key), by the coin's CoinGecko id: the current
  * spot price (cached a few minutes) and historical daily closes (cached permanently per
  * date — they never change). Fetches are best-effort: on rate limits or network failure
- * callers get null and show a placeholder.
+ * callers get null and show a placeholder. A coin with a proxy set has its prices asked through that proxy.
  */
 object PriceService {
     private const val CURRENT_URL = "https://api.coingecko.com/api/v3/simple/price?ids=%s&vs_currencies=usd"
@@ -32,9 +35,12 @@ object PriceService {
     private val current = HashMap<Coin, Pair<Double, Long>>() // price, fetchedAtMs
     private val mutex = Mutex()
 
+    /** The proxy a coin's price requests go through, or null for none; the repository sets it from the server settings. */
+    @Volatile var proxyFor: (Coin) -> SocksProxy? = { null }
+
     suspend fun currentUsd(coin: Coin): Double? = mutex.withLock {
         current[coin]?.takeIf { System.currentTimeMillis() - it.second < 5 * 60_000 }?.first
-            ?: fetch(CURRENT_URL.format(coin.coingeckoId))?.let { parseSpot(it, coin) }
+            ?: fetch(CURRENT_URL.format(coin.coingeckoId), proxyFor(coin))?.let { parseSpot(it, coin) }
                 ?.also { current[coin] = it to System.currentTimeMillis() }
     }
 
@@ -53,7 +59,7 @@ object PriceService {
             return prefs.getFloat(key, 0f).toDouble().takeIf { it > 0 }
         }
         val price = mutex.withLock {
-            fetch(HISTORY_URL.format(coin.coingeckoId, day))?.let {
+            fetch(HISTORY_URL.format(coin.coingeckoId, day), proxyFor(coin))?.let {
                 runCatching {
                     JSONObject(it).getJSONObject("market_data").getJSONObject("current_price").getDouble("usd")
                 }.getOrNull()
@@ -65,8 +71,9 @@ object PriceService {
         return price
     }
 
-    internal suspend fun fetch(url: String): String? = withContext(Dispatchers.IO) {
+    internal suspend fun fetch(url: String, proxy: SocksProxy? = null): String? = withContext(Dispatchers.IO) {
         if(NetworkPolicy.blocked) return@withContext null // cached prices still show
+        if(proxy != null) return@withContext fetchThrough(proxy, url)
         runCatching {
             val connection = URL(url).openConnection() as HttpURLConnection
             connection.connectTimeout = 10_000
@@ -82,4 +89,18 @@ object PriceService {
             }
         }.getOrNull()
     }
+
+    /**
+     * The same request through a SOCKS proxy, on the socket client the wallet server and the indexers use: the proxy is
+     * given the host name, so nothing is looked up or connected to outside it. The connection is not kept.
+     */
+    private suspend fun fetchThrough(proxy: SocksProxy, url: String): String? = runCatching {
+        val uri = URI(url)
+        val endpoint = HttpEndpoint("${uri.scheme}://${uri.rawAuthority}", proxy, timeoutMs = 10_000, label = "Prices")
+        try {
+            endpoint.get((uri.rawPath ?: "") + (uri.rawQuery?.let { "?$it" } ?: ""), "application/json").takeIf { it.status == 200 }?.body
+        } finally {
+            endpoint.close()
+        }
+    }.getOrNull()
 }

@@ -48,7 +48,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.security.SecureRandom
 import kotlin.math.ceil
 
 /**
@@ -61,6 +60,9 @@ class WalletRepository(context: Context) {
     private val walletsDir = File(context.filesDir, "wallets").apply { mkdirs() }
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
+    /** Access keys for Scrypto stack servers, by host; the network code reads them only for the host it talks to. */
+    val accessKeys: AccessKeyStore = sharedAccessKeys(context)
+
     init {
         // migrate the single-wallet layout from v0.3
         val legacy = File(context.filesDir, "wallet.vault")
@@ -69,7 +71,12 @@ class WalletRepository(context: Context) {
             writeMeta("My Wallet", Network.MAINNET)
             legacy.delete()
         }
+        PriceService.proxyFor = { coin -> priceProxy(coin) }
     }
+
+    /** The proxy a coin's price requests go through: the coin's own, mainnet's first, else test mode's. */
+    fun priceProxy(coin: Coin): com.sparrowwallet.mobile.electrum.SocksProxy? =
+        priceProxy(listOf(Network.MAINNET, Network.TESTNET).map { serverSettings(coin, it) })
 
     data class WalletInfo(
         val name: String,
@@ -189,8 +196,7 @@ class WalletRepository(context: Context) {
         else -> null
     }
 
-    fun createNewMnemonic(): String =
-        Bip39.entropyToMnemonic(ByteArray(16).also { SecureRandom().nextBytes(it) })
+    fun createNewMnemonic(words: Int = WalletSetup.seedWordCounts.first()): String = WalletSetup.newMnemonic(words)
 
     /**
      * Seals a new named wallet; returns a user-facing error, or null on success.
@@ -778,9 +784,10 @@ class WalletRepository(context: Context) {
      * Connects with the given settings and returns what identifies the server:
      * [software, protocol] for Electrum, ["Esplora", tip height] for an Esplora API.
      */
-    suspend fun testConnection(s: ServerSettings, coin: Coin = Coin.LITECOIN, network: Network = Network.MAINNET): List<String> =
+    suspend fun testConnection(s: ServerSettings, coin: Coin = Coin.LITECOIN, network: Network = Network.MAINNET,
+                               accessKeyOverride: String? = null): List<String> =
         withContext(Dispatchers.IO) {
-            val backend = Backends.open(s, ChainParams.of(coin, network))
+            val backend = Backends.open(s, ChainParams.of(coin, network), accessKeyOverride)
             try {
                 backend.connect()
                 if(backend is ElectrumBackend) backend.serverVersion() else listOf("Esplora", backend.tipHeight().toString())
@@ -863,25 +870,13 @@ class WalletRepository(context: Context) {
     /** The inscription settings; saving one clears the indexer readers, so the new choice takes effect at once. */
     private val inscriptionPrefs = InscriptionPrefs(prefs) { indexerReaders.clear() }
 
-    /** The effective setting: Built-in for a coin with nothing saved until the one-time notice is answered. */
+    /** The effective setting: with nothing saved, the coin's public indexer where it has one. */
     fun inscriptionSetting(coin: Coin, network: Network): InscriptionSetting = inscriptionPrefs.setting(coin, network)
 
     fun saveInscriptionSetting(coin: Coin, network: Network, setting: InscriptionSetting) {
         inscriptionPrefs.save(coin, network, setting)
         lastScan.clearAll()
     }
-
-    /** The notice's answer ("public" or "builtin"), or null until it is answered. */
-    fun inscriptionDefaultChoice(): String? = inscriptionPrefs.defaultChoice()
-
-    fun saveInscriptionDefaultChoice(choice: String) {
-        inscriptionPrefs.saveDefaultChoice(choice)
-        lastScan.clearAll()
-    }
-
-    /** Whether Home shows the one-time notice for this coin and network (see [InscriptionPrefs.noticeDue]). */
-    fun inscriptionNoticeDue(coin: Coin, network: Network): Boolean =
-        inscriptionPrefs.noticeDue(coin, network)
 
     /**
      * Decides each ready coin of [scan] (see [classifySend]): from the wallet's stored checks (awaited, so a results file
@@ -1518,6 +1513,18 @@ class WalletRepository(context: Context) {
 /** The process's own scope for work a screen starts but must not lose by being left (Check deeper's xpub derivation). */
 private val backgroundScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
 private val derivingXpubs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String>>()
+
+private val accessKeysLock = Any()
+@Volatile private var accessKeysInstance: AccessKeyStore? = null
+
+/** The one access key store of the process, sealed with the Android Keystore and handed to the network code by host. */
+private fun sharedAccessKeys(context: Context): AccessKeyStore =
+    accessKeysInstance ?: synchronized(accessKeysLock) {
+        accessKeysInstance ?: AccessKeyStore(File(context.filesDir, "access-keys.bin"), KeystoreCipher("sparrow-access-keys")).also { store ->
+            accessKeysInstance = store
+            com.sparrowwallet.mobile.electrum.StackAccessKeys.use(store::get)
+        }
+    }
 
 private val inscriptionCheckerLock = Any()
 @Volatile private var inscriptionCheckerInstance: InscriptionChecker? = null

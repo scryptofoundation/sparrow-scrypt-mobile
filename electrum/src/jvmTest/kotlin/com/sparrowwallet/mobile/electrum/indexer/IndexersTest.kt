@@ -232,7 +232,7 @@ class IndexersTest {
     }
 
     @Test fun publicServersPerCoin() {
-        assertEquals("https://ordinalslite.com", Indexers.publicUrl(Coin.LITECOIN, Network.MAINNET))
+        assertEquals("https://ordliteverse.com", Indexers.publicUrl(Coin.LITECOIN, Network.MAINNET))
         assertEquals("https://bells-mainnet-api.nintondo.io", Indexers.publicUrl(Coin.BELLSCOIN, Network.MAINNET))
         assertEquals("https://bells-testnet-api.nintondo.io", Indexers.publicUrl(Coin.BELLSCOIN, Network.TESTNET))
         assertEquals("https://doge-mainnet-api.nintondo.io", Indexers.publicUrl(Coin.DOGECOIN, Network.MAINNET))
