@@ -277,7 +277,7 @@ object CollectiblesModel {
      * A deeper trace can settle the budget and fee reasons; after lost results, only on a chain without rune-like tokens
      * (Bellscoin), where a trace is enough: elsewhere only an indexer answer resolves the loss.
      */
-    private fun canCheckDeeper(reason: String, coin: Coin) = reason == InscriptionTracer.BUDGET_USED ||
+    internal fun canCheckDeeper(reason: String, coin: Coin) = reason == InscriptionTracer.BUDGET_USED ||
         reason == InscriptionTracer.FEES_NEED_DEEPER ||
         (reason == InscriptionChecker.LOST_REASON && !com.sparrowwallet.mobile.crypto.track.ChainRules.hasRuneLikeTokens(coin))
 

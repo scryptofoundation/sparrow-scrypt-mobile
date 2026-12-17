@@ -163,6 +163,11 @@ object TrackerRun {
      * not, and is otherwise left UNCHECKED. Once timeUp says so (checked before each coin that needs the server), the
      * run stops the same way with [TIME_UP]. onResult is told each coin's result as soon as it is decided, in run order,
      * so a caller can save as it goes; progress is told (done, total) after each coin.
+     *
+     * spentClean names outpoints of coins no longer listed that an earlier trace proved Clean at a block that will not
+     * change (the caller decides which, see the phone's InscriptionChecker). A trace that reaches one stops there, as at a
+     * stored row that stands, so the change of a checked coin is not traced through that coin's history again. It never
+     * answers for the coin being traced, for a coin in utxos, or for an outpoint that has a row of its own.
      */
     suspend fun run(
         coin: com.sparrowwallet.mobile.crypto.Coin,
@@ -174,6 +179,7 @@ object TrackerRun {
         answers: Map<String, IndexerAnswer>,
         indexerSource: InscriptionCheck.Source?,
         deeper: Set<String>,
+        spentClean: Set<String> = emptySet(),
         runBudget: Int = RUN_BUDGET,
         timeUp: () -> Boolean = { false },
         onResult: suspend (outpoint: String, check: InscriptionCheck) -> Unit = { _, _ -> },
@@ -184,10 +190,19 @@ object TrackerRun {
         //and only complete checks proven against a mined block stand for their units (an unconfirmed transaction's
         //witness can still change, so a Clean without a block is not passed on)
         var tracing: String? = null
+        val listed = utxos.mapTo(HashSet()) { it.outpoint }
         val known = KnownResults { txid, vout ->
             val outpoint = "$txid:$vout"
             val check = if(outpoint == tracing) null else results[outpoint] ?: stored[outpoint]
-            if(check != null && CheckPolicy.complete(check) && check.blockHash != null) KnownOutput(check.verdict, check.found) else null
+            if(check != null) {
+                if(CheckPolicy.complete(check) && check.blockHash != null) KnownOutput(check.verdict, check.found) else null
+            } else if(outpoint !in listed && outpoint in spentClean) {
+                //A spent coin shown clean earlier. A listed coin (the one being traced is always listed) or an outpoint
+                //with a row is judged by its row alone
+                KnownOutput(Verdict.CLEAN, emptyList())
+            } else {
+                null
+            }
         }
         val tracer = InscriptionTracer(coin, network, source, known, cache)
 

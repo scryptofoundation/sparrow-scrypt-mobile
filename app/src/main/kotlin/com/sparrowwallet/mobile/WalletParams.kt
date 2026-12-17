@@ -10,7 +10,9 @@ import com.sparrowwallet.mobile.crypto.ScriptType
 import com.sparrowwallet.mobile.crypto.Scripts
 import com.sparrowwallet.mobile.crypto.SpendableInput
 import com.sparrowwallet.mobile.crypto.Tx
+import com.sparrowwallet.mobile.electrum.UsedAddresses
 import com.sparrowwallet.mobile.electrum.WalletScanner
+import com.sparrowwallet.mobile.electrum.WalletSnapshot
 import com.sparrowwallet.mobile.storage.VaultData
 import kotlin.math.ceil
 
@@ -218,6 +220,9 @@ internal class SpendTiers(clean: List<SpendableInput>, unchecked: List<Spendable
     /** How many of the [selected] outpoints are Unchecked coins, for the review's warning. */
     fun uncheckedIn(selected: List<String>): Int = selected.count { it in uncheckedOutpoints }
 
+    /** The [selected] outpoints that are Unchecked coins, for the review's own check of them. */
+    fun uncheckedOf(selected: List<String>): List<String> = selected.filter { it in uncheckedOutpoints }
+
     /** How many of the [selected] outpoints are held coins the user included, for the review's note. */
     fun heldIn(selected: List<String>): Int = selected.count { it in heldOutpoints }
 
@@ -248,4 +253,19 @@ internal fun spendables(scan: WalletScanner.UtxoScan, tip: Long, account: HDKey,
         }
     val changePub = account.deriveChild(1).deriveChild(scan.nextChangeIndex.toLong()).pubKey
     return SpendTiers.of(candidates) to Scripts.outputScript(changePub, scriptType)
+}
+
+/** How old Home's sync may be for Send to ask for coins on the addresses it found, instead of walking them all again. */
+const val SEND_REUSES_SYNC_MS = 30 * 60_000L
+
+/**
+ * The used addresses of [snapshot], taken at [takenAt], when Send may reuse them at [now]: the sync recorded them and
+ * is at most [SEND_REUSES_SYNC_MS] old (Home does not sync again while it stays open, and a coin paid since to an address
+ * the sync did not see is only left out of the list, never spent wrongly). Null means walk every address again (on a rate-limited server, peppool.space at
+ * 15 requests a minute, that walk takes minutes).
+ */
+fun reusableAddresses(snapshot: WalletSnapshot?, takenAt: Long?, now: Long): UsedAddresses? {
+    val used = snapshot?.used ?: return null
+    val age = now - (takenAt ?: return null)
+    return used.takeIf { age in 0..SEND_REUSES_SYNC_MS }
 }

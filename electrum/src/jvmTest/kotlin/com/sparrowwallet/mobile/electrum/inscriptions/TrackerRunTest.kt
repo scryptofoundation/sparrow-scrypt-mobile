@@ -61,10 +61,11 @@ class TrackerRunTest {
         runBudget: Int = TrackerRun.RUN_BUDGET,
         timeUp: () -> Boolean = { false },
         onResult: suspend (String, InscriptionCheck) -> Unit = { _, _ -> },
-        chainCoin: Coin = Coin.LITECOIN
+        chainCoin: Coin = Coin.LITECOIN,
+        spentClean: Set<String> = emptySet()
     ): Map<String, InscriptionCheck> = runBlocking {
-        TrackerRun.run(chainCoin, Network.MAINNET, TxCache(), chain, utxos, stored, answers, indexerSource, deeper, runBudget,
-            timeUp, onResult) { done, _ -> progress.add(done) }
+        TrackerRun.run(chainCoin, Network.MAINNET, TxCache(), chain, utxos, stored, answers, indexerSource, deeper, spentClean,
+            runBudget, timeUp, onResult) { done, _ -> progress.add(done) }
     }
 
     /** Review I2: each coin's result is handed on as soon as it is decided, in run order, so a caller can save as it goes. */
@@ -740,7 +741,7 @@ class TrackerRunTest {
         cache.put(chain.txs.getValue(creator.txid))
         val check = runBlocking {
             TrackerRun.run(Coin.LITECOIN, Network.MAINNET, cache, chain, listOf(coin(tx)), emptyMap(), mapOf(outpoint to answer),
-                InscriptionCheck.Source.PUBLIC, emptySet(), TrackerRun.RUN_BUDGET, { false }, { _, _ -> }) { done, _ -> progress.add(done) }
+                InscriptionCheck.Source.PUBLIC, emptySet(), emptySet(), TrackerRun.RUN_BUDGET, { false }, { _, _ -> }) { done, _ -> progress.add(done) }
         }.getValue(outpoint)
         assertEquals(Verdict.INSCRIBED, check.verdict)
         assertEquals(2, chain.calls, "only the trace's two lookups; the reveal came from the cache")
@@ -765,7 +766,7 @@ class TrackerRunTest {
         cache.put(chain.txs.getValue(creator.txid))
         val check = runBlocking {
             TrackerRun.run(Coin.LITECOIN, Network.MAINNET, cache, chain, listOf(coin(tx)), emptyMap(), mapOf(outpoint to answer),
-                InscriptionCheck.Source.PUBLIC, emptySet(), 2, { false }, { _, _ -> }) { done, _ -> progress.add(done) }
+                InscriptionCheck.Source.PUBLIC, emptySet(), emptySet(), 2, { false }, { _, _ -> }) { done, _ -> progress.add(done) }
         }.getValue(outpoint)
         assertEquals(Verdict.INSCRIBED, check.verdict)
         assertEquals(2, chain.calls, "only the trace's two lookups")
@@ -895,5 +896,53 @@ class TrackerRunTest {
         assertTrue(first.reason!!.startsWith(serverError), first.reason)
         chain.failing.clear()
         assertStartsOver(r, first)
+    }
+
+    /**
+     * A spent coin shown clean at a block that will not change stands for its units: the trace of its change reads the
+     * change's own transaction and its parent's (for the input value) and stops there, where it would otherwise walk the
+     * parent's history again and run out of budget.
+     */
+    @Test fun aSpentCoinKeptCleanEndsTheTraceOfItsChange() {
+        val parent = longCoin(1)
+        val change = chain.add(spend(parent.txid, 9_000), 2_600_000)
+        val outpoint = change.txid + ":0"
+        val check = run(listOf(coin(change, height = 2_600_000)), spentClean = setOf(parent.txid + ":0")).getValue(outpoint)
+        assertEquals(Verdict.CLEAN, check.verdict)
+        assertNull(check.reason)
+        assertEquals(block(2_600_000), check.blockHash)
+        assertEquals(2, chain.calls, "the change's transaction and its parent's")
+    }
+
+    /** What the coin's own transaction creates is still found: only the history behind the kept coin is skipped. */
+    @Test fun aKeptCleanParentDoesNotHideWhatTheCoinsOwnTransactionCreates() {
+        val parent = longCoin(1)
+        val made = chain.add(reveal(parent.txid, "hi", 9_000), 2_600_000)
+        val outpoint = made.txid + ":0"
+        val check = run(listOf(coin(made, height = 2_600_000)), spentClean = setOf(parent.txid + ":0")).getValue(outpoint)
+        assertEquals(Verdict.INSCRIBED, check.verdict)
+        assertEquals(listOf(made.txid + "i0"), check.found.map { it.inscriptionId })
+        assertNull(check.reason, "nothing left to trace")
+        assertTrue(check.open.isEmpty())
+        assertEquals(2, chain.calls)
+    }
+
+    /** A kept result is about a spent coin: it never decides the coin being traced, which is traced as any other. */
+    @Test fun aKeptResultNeverDecidesTheCoinBeingTraced() {
+        val tx = longCoin(1)
+        val outpoint = tx.txid + ":0"
+        val check = run(listOf(coin(tx, height = longHeight)), spentClean = setOf(outpoint)).getValue(outpoint)
+        assertEquals(Verdict.UNCHECKED, check.verdict)
+        assertEquals(budgetUsed, check.reason)
+    }
+
+    /** A coin that is listed is judged by its own row alone: with none yet, a kept result does not speak for it. */
+    @Test fun aKeptResultDoesNotSpeakForACoinThatIsListed() {
+        val parent = longCoin(1)
+        val change = chain.add(spend(parent.txid, 9_000), 2_600_000)
+        val result = run(listOf(coin(change, height = 2_600_000), coin(parent, height = longHeight)), spentClean = setOf(parent.txid + ":0"))
+        val check = result.getValue(change.txid + ":0")
+        assertEquals(Verdict.UNCHECKED, check.verdict)
+        assertEquals(budgetUsed, check.reason)
     }
 }

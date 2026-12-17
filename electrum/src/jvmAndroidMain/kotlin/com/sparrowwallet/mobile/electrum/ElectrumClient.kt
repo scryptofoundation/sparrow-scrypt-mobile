@@ -45,7 +45,8 @@ data class SocksProxy(val host: String, val port: Int)
  *  - route through a SOCKS5 proxy (Tor/Orbot), resolving hostnames at the proxy so
  *    .onion servers work, and
  *  - optionally accept self-signed certificates, which most public Electrum-LTC
- *    servers use (desktop Sparrow does trust-on-first-use; a pin store can follow).
+ *    servers use: the first one a server shows is remembered and a different one later is refused
+ *    ([SelfSignedPins]), as desktop Sparrow does.
  * Use [connect] then the query methods, and [close] when done.
  */
 class ElectrumClient(
@@ -95,6 +96,19 @@ class ElectrumClient(
                     s.sslParameters = s.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                 }
                 s.startHandshake()
+                if(allowSelfSigned) {
+                    // nobody vouches for this certificate, so the server is held to the one it first showed;
+                    // a different one is refused here, before the access key or any request is written
+                    val shown = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(s.session.peerCertificates[0].encoded).joinToString("") { "%02x".format(it) }
+                    try {
+                        SelfSignedPins.check(host, port, shown)
+                    } catch(e: CertificateChangedException) {
+                        runCatching { s.close() }
+                        release()
+                        throw e
+                    }
+                }
             }
         } else {
             raw

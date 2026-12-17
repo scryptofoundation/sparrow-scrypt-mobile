@@ -40,6 +40,12 @@ class CoinFormatTest {
     }
 
     @Test
+    fun coinPriceNamesOneCoinSoItIsNotReadAsABalance() {
+        assertEquals("1 DINGO = $0.0000118", formatCoinPrice(Coin.DINGOCOIN, 0.00001179))
+        assertEquals("1 LTC = $84.50", formatCoinPrice(Coin.LITECOIN, 84.5))
+    }
+
+    @Test
     fun usdValueBelowACentSaysSo() {
         assertEquals("< $0.01", formatUsd(1_000, 0.0001))
         assertEquals("$0.00", formatUsd(0, 1.0))

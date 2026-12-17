@@ -64,14 +64,16 @@ data class KeptMark(val runes: Boolean, val runeList: Map<String, RuneBalance>? 
  * [askedFor] (which indexer those answers came from), [lost] (the wallet's earlier file could not be read and was set
  * aside; no run has finished since) with [lostCoins] (the coins that loss still leaves unresolved), and [lastUnreachable],
  * [lastPartial] and [lastRunAt] (whether the last finished run could not reach its indexer or got only some answers, and
- * when it ended) were added in version 1 without a version bump: a file without them loads with none, and an older
+ * when it ended) and [spentClean] (outpoints of spent coins whose Clean result is kept, oldest first, see
+ * [InscriptionChecker]) were added in version 1 without a version bump: a file without them loads with none, and an older
  * reader (ignoreUnknownKeys) skips them.
  */
 @Serializable
 private data class InscriptionFile(val v: Int, val checks: Map<String, InscriptionCheck>, val blocks: Map<Int, String> = emptyMap(),
                                    val marks: Map<String, KeptMark> = emptyMap(), val asked: Map<String, Long> = emptyMap(),
                                    val lost: Boolean = false, val lastUnreachable: Boolean? = null, val lastRunAt: Long? = null,
-                                   val lostCoins: Set<String> = emptySet(), val askedFor: String? = null, val lastPartial: Boolean? = null)
+                                   val lostCoins: Set<String> = emptySet(), val askedFor: String? = null, val lastPartial: Boolean? = null,
+                                   val spentClean: List<String> = emptyList())
 
 /** Everything a wallet's results file holds (see [InscriptionFile] for the optional parts). */
 class StoredFile(
@@ -84,7 +86,8 @@ class StoredFile(
     val lastRunAt: Long? = null,
     val lostCoins: Set<String> = emptySet(),
     val askedFor: String? = null,
-    val lastPartial: Boolean? = null
+    val lastPartial: Boolean? = null,
+    val spentClean: List<String> = emptyList()
 )
 
 /**
@@ -167,7 +170,7 @@ class InscriptionStore(
     }
 
     private fun InscriptionFile.stored() =
-        StoredFile(checks, blocks, marks, asked, lost, lastUnreachable, lastRunAt, lostCoins, askedFor, lastPartial)
+        StoredFile(checks, blocks, marks, asked, lost, lastUnreachable, lastRunAt, lostCoins, askedFor, lastPartial, spentClean)
 
     /** What a read of the wallet's file found. */
     private sealed interface Read {
@@ -224,7 +227,7 @@ class InscriptionStore(
 
     private fun seal(file: StoredFile): ByteArray {
         val content = InscriptionFile(VERSION, file.checks, file.blocks, file.marks, file.asked, file.lost, file.lastUnreachable,
-            file.lastRunAt, file.lostCoins, file.askedFor, file.lastPartial)
+            file.lastRunAt, file.lostCoins, file.askedFor, file.lastPartial, file.spentClean)
         return cipher.seal(json.encodeToString(InscriptionFile.serializer(), content).encodeToByteArray())
     }
 

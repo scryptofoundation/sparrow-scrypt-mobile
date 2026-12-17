@@ -59,7 +59,9 @@ internal enum class TxKind(val chip: String) {
     RECEIVED("RECEIVED"),
     SENT("SENT"),
     MOVE_PRIVATE("MOVE → PRIVATE"),
-    MOVE_PUBLIC("MOVE → PUBLIC")
+    MOVE_PUBLIC("MOVE → PUBLIC"),
+    /** A payment from the wallet to its own address: the coins stayed, only the fee left. */
+    TRANSFER("TRANSFER")
 }
 
 /** Everything the activity list and detail screen need about one transaction. */
@@ -71,12 +73,29 @@ internal data class TxInfo(
     val confirmations: Int?,    // null when unknown (mweb entries)
     val txid: String,           // txid, or outputId for live mweb coins
     val delta: Long,            // signed litoshis
-    val mweb: Boolean
+    val mweb: Boolean,
+    /** For a transfer to the wallet's own address, the amount that moved ([delta] is then the fee alone); else null. */
+    val moved: Long? = null
 )
 
-internal fun kindFor(delta: Long, label: String?): TxKind = when {
+/** The activity row's line under the title for a transfer: what moved, since the amount beside it is only the fee. */
+internal fun transferNote(moved: Long): String = "${formatUnitsShort(moved)} moved"
+
+/** The line under an activity row's amount: its value in dollars, marked as the fee for a transfer. */
+internal fun activityFiat(kind: TxKind, delta: Long, usdNow: Double?): String = when {
+    kind != TxKind.TRANSFER -> formatUsd(delta, usdNow)
+    usdNow == null -> "fee"
+    else -> "fee · ${formatUsd(delta, usdNow)}"
+}
+
+/** The detail screen's rows for a transfer: what moved and what it cost. */
+internal fun transferRows(coin: com.sparrowwallet.mobile.crypto.Coin, moved: Long, delta: Long): List<Pair<String, String>> =
+    listOf("Moved to your own address" to formatAmount(coin, moved), "Network fee" to formatAmount(coin, kotlin.math.abs(delta)))
+
+internal fun kindFor(delta: Long, label: String?, moved: Long? = null): TxKind = when {
     label?.startsWith("Move to Private", ignoreCase = true) == true -> TxKind.MOVE_PRIVATE
     label?.startsWith("Move to Public", ignoreCase = true) == true -> TxKind.MOVE_PUBLIC
+    moved != null -> TxKind.TRANSFER
     delta >= 0 -> TxKind.RECEIVED
     else -> TxKind.SENT
 }
@@ -89,6 +108,7 @@ internal fun kindColor(kind: TxKind): Color {
         TxKind.SENT -> MaterialTheme.colorScheme.onSurfaceVariant
         TxKind.MOVE_PRIVATE -> if(dark) LtcPalette.copperDark else LtcPalette.copperLight
         TxKind.MOVE_PUBLIC -> if(dark) LtcPalette.blueDark else LtcPalette.blueLight
+        TxKind.TRANSFER -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 }
 
@@ -280,7 +300,7 @@ internal fun BalanceHeader(
         Text(
             listOfNotNull(
                 total?.let { "≈ ${formatUsd(it, usdNow)}" },
-                usdNow?.let { "${formatUsdPrice(it)} / ${coin.ticker}" },
+                usdNow?.let { formatCoinPrice(coin, it) },
                 fiatNote
             ).joinToString(" · ").ifEmpty { " " },
             fontFamily = MonoFont, fontSize = 11.sp,
@@ -340,6 +360,7 @@ internal fun kindTitle(kind: TxKind): String = when(kind) {
     TxKind.SENT -> "Sent"
     TxKind.MOVE_PRIVATE -> "Moved to Private"
     TxKind.MOVE_PUBLIC -> "Moved to Public"
+    TxKind.TRANSFER -> "Transfer to yourself"
 }
 
 @Composable
@@ -372,7 +393,8 @@ internal fun ActivityRow(tx: TxInfo, usdNow: Double?, onClick: () -> Unit) {
             Text(
                 listOfNotNull(
                     if(tx.height <= 0) "Pending" else formatDay(tx.timestamp),
-                    kindTitle(tx.kind).takeIf { !tx.label.isNullOrEmpty() }
+                    kindTitle(tx.kind).takeIf { !tx.label.isNullOrEmpty() },
+                    tx.moved?.takeIf { tx.kind == TxKind.TRANSFER }?.let { transferNote(it) }
                 ).joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -387,7 +409,7 @@ internal fun ActivityRow(tx: TxInfo, usdNow: Double?, onClick: () -> Unit) {
                         else MaterialTheme.colorScheme.onSurface
             )
             Text(
-                formatUsd(tx.delta, usdNow),
+                activityFiat(tx.kind, tx.delta, usdNow),
                 fontFamily = MonoFont, fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 1.dp)

@@ -15,3 +15,12 @@ object NoRateLimitWait : CoroutineContext.Element, CoroutineContext.Key<NoRateLi
 
 /** A call refused with HTTP 429 under [NoRateLimitWait]. */
 class RateLimitedException(message: String) : IOException(message)
+
+/**
+ * Told each time a call waits out a rate limit (HTTP 429) before trying again, with the wait in seconds, so a screen
+ * waiting on the call can say the server is busy instead of looking stuck. Put it in the coroutine context of the calls.
+ */
+class RateLimitNotice(val onWait: (seconds: Long) -> Unit) : CoroutineContext.Element {
+    companion object Key : CoroutineContext.Key<RateLimitNotice>
+    override val key: CoroutineContext.Key<*> get() = Key
+}

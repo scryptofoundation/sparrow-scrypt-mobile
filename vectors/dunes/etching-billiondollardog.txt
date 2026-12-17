@@ -1,0 +1,8 @@
+# Dogecoin mainnet cd0a877ea83f338b74c4f11d9be0104396bd6a357c0d05cf79318d758a42a570 (block 5280644, tx 50), fetched
+# 2026-11-07 with blockchain.transaction.get from dogecoin.stackwallet.com:50022.
+# Etches BILLION•DOLLAR•DOG: flags 1 (etching), divisibility 1, spacers 4160, symbol U+1F436, premine 21000000.
+# DogeOrd (GET https://explorer.doginals.store/v1/dune/DOGECOIN:BILLIONDOLLARDOG, 2026-11-07): name BILLION•DOLLAR•DOG,
+# divisibility 1, premine 21000000, etched_height 5280644, etching txid as above.
+# Copied from drongo's test resources (release/2.5.7-beta.5); the same bytes fetched read-only 2026-11-18 from
+# https://api.blockcypher.com/v1/doge/main/txs/cd0a877ea83f338b74c4f11d9be0104396bd6a357c0d05cf79318d758a42a570?includeHex=true
+0100000001540fd11d0dd2ff5115d48ae4d5023c6e392b12b665e74350122b83b0d315f3f8020000006a4730440220469cdeeac848a0b77481c8e0eaa207295002f11235cf84598112f97bc6eb9f83022056328e7799026d14d81011c117f3e5bac93c0ac0426679f447a1214b8f08463a012103c2bfdced04d50da46b13a163c7fc4f40e6cd53646a85dacfb7bfcd2fd57f0811ffffffff030000000000000000206a01441c02010482acff95c4bfe89ff6f07c0101039f400586e736168980dd40a0860100000000001976a914ef0316075015ddb086b8a5ada60da830d5b952d388ac40ea2adc000000001976a914ef0316075015ddb086b8a5ada60da830d5b952d388ac00000000

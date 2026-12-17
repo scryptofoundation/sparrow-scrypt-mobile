@@ -79,7 +79,12 @@ class MainActivity : ComponentActivity() {
         }
         val repo = WalletRepository(applicationContext)
         SyncWorker.schedule(applicationContext, repo.syncStore.intervalMinutes)
-        setContent { App(repo) }
+        // seed words and wallet passwords are kept out of screenshots, recordings and the recent-apps picture
+        val guard = ScreenGuard { secure ->
+            if(secure) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        setContent { androidx.compose.runtime.CompositionLocalProvider(LocalScreenGuard provides guard) { App(repo) } }
     }
 }
 
@@ -425,7 +430,7 @@ private fun App(repo: WalletRepository) {
                     val cleaned = label.trim().ifEmpty { null }
                     screen = if(newData == null) Screen.WalletList else Screen.TxDetail(
                         s.home.withData(mapOf(s.home.name to newData)),
-                        s.tx.copy(label = cleaned, kind = kindFor(s.tx.delta, cleaned))
+                        s.tx.copy(label = cleaned, kind = kindFor(s.tx.delta, cleaned, s.tx.moved))
                     )
                 } else null,
                 onBack = { screen = s.home }
@@ -684,10 +689,12 @@ private fun AirGapSetting(
         var error by remember { mutableStateOf<String?>(null) }
         var busy by remember { mutableStateOf(false) }
         AlertDialog(
+            properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
             onDismissRequest = { if(!busy) { leaving = false; passwords.clear(); ownPassword = emptySet(); error = null } },
             title = { Text("Go back online?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SecretOnScreen()
                     Text("Wallets kept offline will be on a device that connects to the internet. " +
                         "Enter each wallet's password to continue.")
                     for(name in fields) {
@@ -796,6 +803,7 @@ private fun LinkSendScreen(repo: WalletRepository, pairing: SparrowLink.Pairing,
                 NetworkBadge(w.network)
             }
         }
+        SecretOnScreen()
         OutlinedTextField(
             value = password, onValueChange = { password = it },
             label = { Text("Wallet password") },
@@ -856,6 +864,7 @@ private fun ImportSparrowScreen(
                 "Enter the desktop passwords; both are re-encrypted on this phone with a password of your choice.",
             style = MaterialTheme.typography.bodyMedium
         )
+        SecretOnScreen()
         OutlinedTextField(
             value = filePassword, onValueChange = { filePassword = it },
             label = { Text(if(linked == null) "Desktop wallet password" else "Desktop password: ${payload.wallet.name}") },
@@ -975,6 +984,7 @@ private fun SaveWalletScreen(
         if(WalletSetup.scriptTypes(coin, network).size > 1) {
             ScriptTypePicker(WalletSetup.scriptTypes(coin, network), scriptType) { scriptType = it }
         }
+        SecretOnScreen()
         if(mnemonicEditable) {
             OutlinedTextField(
                 value = phrase, onValueChange = { phrase = it },
@@ -1029,6 +1039,7 @@ private fun UnlockScreen(name: String, repo: WalletRepository, unlockFamily: (St
     val scope = rememberCoroutineScope()
     ScreenColumn {
         Text("Unlock \"$name\"", style = MaterialTheme.typography.headlineSmall)
+        SecretOnScreen()
         remember(name) { repo.listWallets().let { all -> unlockHint(all.firstOrNull { it.name == walletFileName(name) }, all) } }?.let {
             Text(it, style = MaterialTheme.typography.bodySmall)
         }
@@ -1186,11 +1197,15 @@ private fun TxDetailScreen(tx: TxInfo, coin: Coin, network: Network, onSaveLabel
                     tx.confirmations != null -> "%,d confirmations".format(tx.confirmations)
                     else -> "confirmed"
                 })
+                if(tx.kind == TxKind.TRANSFER && tx.moved != null) {
+                    // the amount at the top is only the fee: say what moved
+                    transferRows(coin, tx.moved, tx.delta).forEach { (k, v) -> kv(k, v) }
+                }
                 if(tx.height > 0) kv("Block", "%,d".format(tx.height))
                 kv("Date", formatDate(tx.timestamp?.takeIf { it > 0 }))
                 kv(if(tx.mweb && tx.txid.length != 64) "Output id" else "Txid",
                     tx.txid.take(10) + "…" + tx.txid.takeLast(8))
-                usdThen?.let { kv("Value then", "${formatUsdPrice(it)} / ${coin.ticker}") }
+                usdThen?.let { kv("Price then", formatCoinPrice(coin, it)) }
             }
         }
         Button(
@@ -1412,7 +1427,7 @@ private fun HomeScreen(
         })
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = onSend, enabled = !gapped, modifier = Modifier.weight(1f)) { Text("Send") }
-            Button(onClick = { onReceive(snapshot?.firstUnusedReceiveIndex ?: 0) }, modifier = Modifier.weight(1f)) {
+            Button(onClick = { onReceive(repo.nextReceiveIndex(data)) }, modifier = Modifier.weight(1f)) {
                 Text("Receive")
             }
             OutlinedButton(onClick = { refresh() }, enabled = !syncing && !gapped, modifier = Modifier.weight(1f)) {
@@ -1441,14 +1456,15 @@ private fun HomeScreen(
                     }
                     for(tx in snap.history.take(25)) {
                         val info = TxInfo(
-                            kind = kindFor(tx.delta, data.txLabels[tx.txid]),
+                            kind = kindFor(tx.delta, data.txLabels[tx.txid], tx.movedToSelf),
                             label = data.txLabels[tx.txid],
                             timestamp = tx.timestamp,
                             height = tx.height,
                             confirmations = tx.confirmations,
                             txid = tx.txid,
                             delta = tx.delta,
-                            mweb = false
+                            mweb = false,
+                            moved = tx.movedToSelf
                         )
                         ActivityRow(info, usdNow) { onTx(info) }
                     }
@@ -2090,7 +2106,10 @@ private fun ReceiveScreen(repo: WalletRepository, home: Screen.Home, startIndex:
             val address = remember(account, index, data) { repo.receiveAddress(data, account, index) }
             // every address shown stays watched by the next sync, however far Next address goes
             LaunchedEffect(data, index) { repo.noteReceiveShown(data, index) }
+            // read once: going to this screen ends Home's sync, so nothing here would change it
+            val note = remember(data) { repo.nextReceiveNote(data) }
             QrImage(PaymentUri.build(repo.coin(data), address))
+            note?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Address #$index", style = MaterialTheme.typography.titleSmall)
@@ -2288,18 +2307,32 @@ private fun SendScreen(
     var amountIsUsd by remember { mutableStateOf(false) }
     var feeRate by remember { mutableStateOf<Long?>(null) }
     var scannedCoins by remember { mutableStateOf<SendCoins?>(null) }
+    // set while the coin list waits out the server's rate limit, so "checking coins" does not look stuck
+    var serverBusy by remember { mutableStateOf(false) }
     var maturing by remember { mutableStateOf(0L) }
     // coins that may carry an inscription or tokens are held back unless the user includes them
     var includeHeld by remember { mutableStateOf(false) }
     // a sweep (Send max, a peg-in's too) leaves coins not yet checked for inscriptions out unless the user includes them
     var includeUnchecked by remember { mutableStateOf(false) }
+    // the review checks the coins a payment spends that have no standing inscription check (see ReviewCheck): one
+    // attempt a coin a visit, and the preview is built again when a check ends
+    val reviewTried = remember { HashSet<String>() }
+    var reviewCoins by remember { mutableStateOf<List<ReviewCoin>>(emptyList()) }
+    var reviewChecked by remember { mutableStateOf(false) }
+    var reviewAgain by remember { mutableStateOf(0) }
+    val reviewProgress = remember(publicData) { publicData?.let { repo.inscriptionProgress(it) } }?.collectAsState()
     LaunchedEffect(Unit) {
         if(NetworkPolicy.blocked) return@LaunchedEffect
-        usdRate = PriceService.currentUsd(sendCoin)
-        feeRate = runCatching { repo.currentFeeRate(sendCoin, network) }.getOrNull()
-        val coins = publicData?.let { d -> runCatching { repo.sendCoins(d, publicAccount!!) }.getOrNull() }
-        scannedCoins = coins ?: SendCoins(emptyList(), 0L)
-        maturing = coins?.maturing ?: 0L
+        // the price runs on its own, so a slow price service does not hold up the coin list; the fee rate comes first,
+        // so the coins never show as unable to cover the payment while it loads
+        launch { usdRate = PriceService.currentUsd(sendCoin) }
+        launch(com.sparrowwallet.mobile.electrum.RateLimitNotice { serverBusy = true }) {
+            feeRate = runCatching { repo.currentFeeRate(sendCoin, network) }.getOrNull()
+            val coins = publicData?.let { d -> runCatching { repo.sendCoins(d, publicAccount!!) }.getOrNull() }
+            scannedCoins = coins ?: SendCoins(emptyList(), 0L)
+            maturing = coins?.maturing ?: 0L
+            serverBusy = false
+        }
     }
     val heldCoins = scannedCoins?.held.orEmpty()
     val uncheckedCoins = scannedCoins?.unchecked.orEmpty()
@@ -2446,6 +2479,35 @@ private fun SendScreen(
         }
     }
 
+    LaunchedEffect(preview, reviewAgain) {
+        val p = preview as? WalletRepository.SendPreview
+        val data = publicData
+        val account = publicAccount
+        if(p == null || data == null || account == null || p.uncheckedInputs.isEmpty() || NetworkPolicy.blocked) {
+            reviewCoins = emptyList()
+            return@LaunchedEffect
+        }
+        val checked = reviewPass(p.uncheckedInputs, reviewTried, sendCoin, repo.deeperCheckOffered(data),
+            rows = { repo.loadInscriptionChecks(data).orEmpty() }, busy = { repo.inscriptionCheckBusy(data) },
+            startRun = { repo.startInscriptionCheck(data, account) }, awaitIdle = { repo.awaitInscriptionChecks(data) },
+            show = { reviewCoins = it })
+        if(!checked) {
+            return@LaunchedEffect
+        }
+        // the notices above the amount (held coins, what a sweep leaves out) follow the checks as they are now. Read
+        // before the preview is touched: clearing it ends this effect at its next suspension
+        val coins = runCatching { repo.sendCoins(data, account) }.getOrNull()
+        // a preview holds a signed transaction: it is dropped and built again with the checks as they are now, never
+        // changed in place, so a coin the check now holds back cannot be sent from the old review. Only the preview this
+        // pass looked at, and never over a send that has begun
+        if(preview === p && !busy && sentTxid == null) {
+            coins?.let { scannedCoins = it; maturing = it.maturing }
+            reviewChecked = true
+            preview = null
+            buildPreview()
+        }
+    }
+
     ScreenColumn {
         Column {
             Text("Send", style = MaterialTheme.typography.headlineSmall)
@@ -2492,8 +2554,7 @@ private fun SendScreen(
             if(publicData != null && publicAccount != null) {
                 OutlinedButton(
                     onClick = {
-                        address = repo.receiveAddress(publicData, publicAccount,
-                            repo.cachedSnapshot(publicData)?.firstUnusedReceiveIndex ?: 0)
+                        address = repo.receiveAddress(publicData, publicAccount, repo.nextReceiveIndex(publicData))
                         sendMax = false; preview = null
                     },
                     enabled = !busy, modifier = Modifier.weight(1f)
@@ -2514,7 +2575,7 @@ private fun SendScreen(
             Row(verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().clickable { sharedConfirmed = !sharedConfirmed; preview = null }) {
                 Checkbox(checked = sharedConfirmed, onCheckedChange = { sharedConfirmed = it; preview = null })
-                Text("The recipient expects ${sendCoin.displayName}", style = MaterialTheme.typography.bodySmall)
+                Text(sendWarningTick(sendCoin), style = MaterialTheme.typography.bodySmall)
             }
         }
         if(address.isNotBlank() && addressError == null) {
@@ -2536,7 +2597,7 @@ private fun SendScreen(
             verticalAlignment = Alignment.CenterVertically) {
             SectionLabel("Paying from")
             if(fundingPrivate == null) {
-                Text(if(utxos == null) "checking coins…" else copy.shortfall, fontFamily = MonoFont,
+                Text(if(utxos == null) checkingCoins(serverBusy) else copy.shortfall, fontFamily = MonoFont,
                     style = MaterialTheme.typography.bodySmall, maxLines = 1,
                     color = MaterialTheme.colorScheme.error)
             } else if(copy.showLayers) {
@@ -2614,7 +2675,7 @@ private fun SendScreen(
                     estimatedFee != null && fundingCovers ->
                         "≈ ${formatAmountShort(sendCoin, estimatedFee)} · ${formatUsd(estimatedFee, usdRate)}"
                     !amountEntered -> "…"
-                    utxos == null && fundingPrivate != true -> "checking coins…"
+                    utxos == null && fundingPrivate != true -> checkingCoins(serverBusy)
                     fundingPrivate == false -> copy.cannotCover
                     fundingPrivate == true -> "private coins can't cover this"
                     else -> copy.shortfall
@@ -2649,7 +2710,21 @@ private fun SendScreen(
                 Text(heldWarning(p.held), style = MaterialTheme.typography.bodySmall, color = LtcPalette.amber)
             }
             if(p.unchecked > 0) {
-                Text(uncheckedWarning(p.unchecked), style = MaterialTheme.typography.bodySmall, color = LtcPalette.amber)
+                Text(ReviewCheck.note(reviewCoins, p.unchecked, reviewProgress?.value),
+                    style = MaterialTheme.typography.bodySmall, color = LtcPalette.amber)
+                val deeper = reviewCoins.filter { it.step == ReviewStep.DEEPER }
+                if(deeper.isNotEmpty() && publicData != null) {
+                    OutlinedButton(
+                        onClick = {
+                            // the user's own attempt for these coins: the pass that follows waits for it, then previews again
+                            deeper.forEach { reviewTried += it.outpoint; repo.requestDeeperCheck(publicData, it.outpoint) }
+                            reviewAgain++
+                        },
+                        enabled = !busy, modifier = Modifier.fillMaxWidth()
+                    ) { Text(ReviewCheck.CHECK_DEEPER_NOW) }
+                }
+            } else if(reviewChecked) {
+                Text(ReviewCheck.ALL_CHECKED, style = MaterialTheme.typography.bodySmall)
             }
         }
         (preview as? WalletRepository.MwebSendPreview)?.let { p ->
@@ -2814,6 +2889,19 @@ private fun ServerScreen(repo: WalletRepository, data: VaultData, onBack: () -> 
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
             LabeledSwitch("Use TLS", useTls) { useTls = it }
             LabeledSwitch("Accept self-signed certificate", selfSigned) { selfSigned = it }
+            // a self-signed server is held to the certificate it first showed; forgetting it is how a new one is accepted
+            val pinPort = port.trim().toIntOrNull()
+            var pinForgotten by remember(host, port) { mutableStateOf(false) }
+            // shown for any host and port with a saved certificate, ticked or not: a built-in fallback server has one too
+            if(pinPort != null && !pinForgotten &&
+                com.sparrowwallet.mobile.electrum.SelfSignedPins.isRemembered(host, pinPort)) {
+                Text("This server's certificate is saved. A different one will be refused.", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = {
+                    com.sparrowwallet.mobile.electrum.SelfSignedPins.forget(host, pinPort)
+                    pinForgotten = true
+                    status = "Saved certificate forgotten. The next one this server shows will be saved."
+                }) { Text("Forget saved certificate") }
+            }
             OutlinedTextField(value = electrumKey, onValueChange = { electrumKey = it },
                 label = { Text("Access key (only if your server asks for one)") },
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
@@ -2929,6 +3017,7 @@ private fun DetailsScreen(repo: WalletRepository, name: String, data: VaultData,
 
     ScreenColumn {
         Text("Wallet details", style = MaterialTheme.typography.headlineSmall)
+        SecretOnScreen()
         val shown = revealed
         if(shown == null) {
             Text("Re-enter the wallet password to view the seed and keys.",
@@ -2992,3 +3081,6 @@ private fun DetailsScreen(repo: WalletRepository, name: String, data: VaultData,
         BackButton(onClick = onBack)
     }
 }
+
+/** What Send shows while its coin list loads; [serverBusy] when the server made it wait (rate limited) at least once. */
+internal fun checkingCoins(serverBusy: Boolean): String = if(serverBusy) "server busy, retrying…" else "checking coins…"

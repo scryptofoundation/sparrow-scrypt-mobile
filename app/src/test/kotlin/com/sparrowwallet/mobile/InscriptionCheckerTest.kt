@@ -470,6 +470,56 @@ class InscriptionCheckerTest {
         }
     }
 
+    /**
+     * The check run reads a coin's creating transaction once its trace is Clean, as for a runestone: a dunestone there (the
+     * real Dogecoin ones under vectors/dunes, or a non-minimal push of "D") makes the row "may carry runes", which Send
+     * holds, on every coin, with no indexer or with one whose "nothing" cannot vouch for tokens. The dunestone costs no
+     * read the runestone does not.
+     */
+    @Test fun aDunestoneMakesTheCheckRunSayMayCarryRunes(): Unit = runBlocking {
+        val real = listOf("etching-billiondollardog.txt", "transfer-onedunelambo.txt").map { name ->
+            File("../vectors/dunes/$name").readLines().single { it.isNotBlank() && !it.startsWith("#") }.trim().hexToBytes()
+        }
+        val nonMinimal = scripted(listOf("aa".repeat(32) to 0), listOf(0L to "6a4c0144", 5_000_000L to "51"))
+        val runestone = scripted(listOf("aa".repeat(32) to 0), listOf(0L to "6a5d00", 5_000_000L to "51"))
+        for(coin in listOf(Coin.DOGECOIN, Coin.PEPECOIN, Coin.JUNKCOIN, Coin.LITECOIN, Coin.BELLSCOIN)) {
+            for(withIndexer in listOf(false, true)) {
+                val reads = HashMap<String, Int>()
+                for(bytes in real + nonMinimal + runestone) {
+                    val chain = FakeChain()
+                    val txid = chain.add(bytes, 100)
+                    val parsed = RawTx.parse(bytes)
+                    //the last output that is not the OP_RETURN: change on the real ones, never a postage value
+                    val vout = parsed.outputs.indexOfLast { it.script[0] != 0x6a.toByte() }
+                    val indexer = if(!withIndexer) null else FakeIndexer { asked -> asked.associateWith { nothing(it) } }.also { it.runesAware = false }
+                    val result = checker(newDir(), CheckerCipher()).check(wallet, coin, Network.MAINNET, chain,
+                        listOf(Utxo(txid, vout, 100, parsed.outputs[vout].value)), indexer = indexer,
+                        indexerSource = if(withIndexer) InscriptionCheck.Source.YOUR_OWN else null).getValue("$txid:$vout")
+                    val case = "$coin indexer=$withIndexer $txid"
+                    assertEquals(com.sparrowwallet.mobile.electrum.inscriptions.CheckPolicy.MAY_CARRY_RUNES, result.reason, case)
+                    assertEquals(CoinState.HELD, coinState(result, null, localMayCarry = false, hasAnyResults = true,
+                        runeLike = com.sparrowwallet.mobile.crypto.track.ChainRules.hasRuneLikeTokens(coin), runesIndexed = false), case)
+                    reads[txid] = chain.rawCalls
+                }
+                assertEquals(reads.getValue(RawTx.parse(runestone).txid), reads.getValue(RawTx.parse(nonMinimal).txid), "$coin reads")
+            }
+        }
+    }
+
+    /** A legacy transaction spending (txid, vout) with an empty scriptSig, paying each (value, script hex). */
+    private fun scripted(spends: List<Pair<String, Int>>, outputs: List<Pair<Long, String>>): ByteArray {
+        var b = le(2, 4) + byteArrayOf(spends.size.toByte())
+        for((txid, vout) in spends) {
+            b += txid.hexToBytes().reversedArray() + le(vout.toLong(), 4) + byteArrayOf(0) + le(0xFFFFFFFFL, 4)
+        }
+        b += byteArrayOf(outputs.size.toByte())
+        for((value, script) in outputs) {
+            val bytes = script.hexToBytes()
+            b += le(value, 8) + byteArrayOf(bytes.size.toByte()) + bytes
+        }
+        return b + le(0, 4)
+    }
+
     /** Each row keeps the listed coin's value and address position, from the coin list. */
     @Test fun coinValueAndPositionAreStored(): Unit = runBlocking {
         val chain = FakeChain()
@@ -626,6 +676,45 @@ class InscriptionCheckerTest {
         assertFalse(job!!.isCancelled)
     }
 
+    /** The payment review waits for a wallet's check, whoever started it. */
+    @Test fun awaitIdleReturnsOnlyOnceTheRunHasEnded(): Unit = runBlocking {
+        val checker = checker(newDir(), CheckerCipher())
+        assertFalse(checker.isBusy(wallet))
+        kotlinx.coroutines.withTimeout(5_000) { checker.awaitIdle(wallet) }
+        val release = CompletableDeferred<Unit>()
+        val job = checker.start(wallet) { release.await(); emptyMap() }!!
+        assertTrue(checker.isBusy(wallet), "a run holds the wallet")
+        val waiter = CoroutineScope(Job()).launch { checker.awaitIdle(wallet) }
+        kotlinx.coroutines.delay(150)
+        assertTrue(waiter.isActive, "returned while the run still goes")
+        release.complete(Unit)
+        kotlinx.coroutines.withTimeout(5_000) { waiter.join() }
+        assertTrue(job.isCompleted)
+        assertFalse(checker.isBusy(wallet))
+    }
+
+    /** A Check deeper asked while a run goes starts when that run ends: the review waits for it too. */
+    @Test fun awaitIdleWaitsForACheckDeeperQueuedBehindTheRun(): Unit = runBlocking {
+        val checker = checker(newDir(), CheckerCipher())
+        val d = deep(checker)
+        val release = CompletableDeferred<Unit>()
+        val deeperStarted = CompletableDeferred<Unit>()
+        val deeperRelease = CompletableDeferred<Unit>()
+        checker.start(wallet) { release.await(); emptyMap() }!!
+        assertNull(checker.requestDeeper(wallet, d.outpoint) { deeperStarted.complete(Unit); deeperRelease.await(); emptyMap() },
+            "queued behind the run")
+        assertTrue(checker.isBusy(wallet))
+        val waiter = CoroutineScope(Job()).launch { checker.awaitIdle(wallet) }
+        release.complete(Unit)
+        kotlinx.coroutines.withTimeout(5_000) { deeperStarted.await() }
+        kotlinx.coroutines.delay(150)
+        assertTrue(waiter.isActive, "returned while the Check deeper still goes")
+        deeperRelease.complete(Unit)
+        kotlinx.coroutines.withTimeout(5_000) { waiter.join() }
+        assertFalse(checker.isBusy(wallet))
+        assertEquals(emptySet(), checker.deeperQueued(wallet).value)
+    }
+
     /** Residual R3: a wallet deleted while the worker lists its coins (before the check begins) is not written back. */
     @Test fun aWalletForgottenWhileItsCoinsAreListedIsNotWrittenBack(): Unit = runBlocking {
         val dir = newDir()
@@ -751,6 +840,199 @@ class InscriptionCheckerTest {
         assertEquals(setOf("$b:0"), after.keys)
         assertEquals(setOf("$b:0"), InscriptionStore(dir, cipher).load(wallet).keys)
         assertEquals(setOf("$b:0"), checker.results(wallet).keys)
+    }
+
+    /** Dogecoin's long coin: 600 steps above its first inscription (4,600,000), the tip 200,000 blocks on. */
+    private fun dogeLongCoin(chain: FakeChain, n: Int, depth: Int = 600): String {
+        chain.tip = 5_200_000
+        var previous = chain.add(tx(listOf("cc".repeat(32) to n), listOf(10_000L)), 4_000_000)
+        for(i in 0 until depth) {
+            previous = chain.add(tx(listOf(previous to 0), listOf(10_000L)), 5_000_000 + i)
+        }
+        return previous
+    }
+
+    /** A check on Dogecoin, where no indexer's "nothing" decides a coin: every Clean row is the trace's own. */
+    private suspend fun InscriptionChecker.doge(chain: FakeChain, utxos: List<Utxo>, deeper: Set<String> = emptySet()) =
+        check(wallet, Coin.DOGECOIN, Network.MAINNET, chain, utxos, deeper)
+
+    /**
+     * A coin shown clean at a block deep below the tip keeps that result once it is spent. Its change, checked again when
+     * mined by a checker with nothing cached, reads its own transaction and its parent's and stops there: without the kept
+     * result the parent's long history is walked again and the lookups run out.
+     */
+    @Test fun aSpentCoinsCleanResultEndsTheCheckOfItsChange(): Unit = runBlocking {
+        val chain = FakeChain()
+        val parent = dogeLongCoin(chain, 1)
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        val first = checker(dir, cipher)
+        val proven = first.doge(chain, listOf(Utxo(parent, 0, 5_000_599, 10_000)), deeper = setOf("$parent:0"))
+        assertEquals(Verdict.CLEAN, proven.getValue("$parent:0").verdict)
+
+        //Spent: its change is unconfirmed and the parent is no longer listed, so this run drops the parent's row
+        val change = chain.add(tx(listOf(parent to 0), listOf(9_000L)), 0)
+        first.doge(chain, listOf(Utxo(change, 0, 0, 9_000)))
+        assertEquals(setOf("$change:0"), InscriptionStore(dir, cipher).load(wallet).keys)
+
+        //Mined, and checked by a new checker over the same files, which has no transaction cached
+        chain.heights[change] = 5_199_990
+        chain.rawCalls = 0
+        val after = checker(dir, cipher).doge(chain, listOf(Utxo(change, 0, 5_199_990, 9_000))).getValue("$change:0")
+        assertNull(after.reason)
+        assertEquals(Verdict.CLEAN, after.verdict)
+        assertEquals(FakeChain.block(5_199_990), after.blockHash)
+        assertEquals(2, chain.rawCalls, "the change's transaction and its parent's")
+    }
+
+    /**
+     * Only a block deep below the tip counts as one that will not change, so change mined a few blocks ago and spent again
+     * is not kept. The check of what it paid still ends at the kept coin behind it.
+     */
+    @Test fun aShallowSpentCoinIsNotKeptAndTheKeptCoinBehindItEndsTheCheck(): Unit = runBlocking {
+        val chain = FakeChain()
+        val parent = dogeLongCoin(chain, 1)
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        val first = checker(dir, cipher)
+        first.doge(chain, listOf(Utxo(parent, 0, 5_000_599, 10_000)), deeper = setOf("$parent:0"))
+        val change = chain.add(tx(listOf(parent to 0), listOf(9_000L)), 5_199_990)
+        assertEquals(Verdict.CLEAN, first.doge(chain, listOf(Utxo(change, 0, 5_199_990, 9_000))).getValue("$change:0").verdict)
+        assertEquals(listOf("$parent:0"), InscriptionStore(dir, cipher).loadAll(wallet)!!.spentClean)
+
+        //Spent again five blocks later
+        val second = chain.add(tx(listOf(change to 0), listOf(8_000L)), 0)
+        first.doge(chain, listOf(Utxo(second, 0, 0, 8_000)))
+        assertEquals(listOf("$parent:0"), InscriptionStore(dir, cipher).loadAll(wallet)!!.spentClean, "the shallow change is not kept")
+
+        chain.heights[second] = 5_199_995
+        chain.rawCalls = 0
+        val after = checker(dir, cipher).doge(chain, listOf(Utxo(second, 0, 5_199_995, 8_000))).getValue("$second:0")
+        assertNull(after.reason)
+        assertEquals(Verdict.CLEAN, after.verdict)
+        assertEquals(3, chain.rawCalls, "its own transaction, the shallow change's and the kept coin's")
+    }
+
+    private fun spentRow(n: Int, verdict: Verdict = Verdict.CLEAN, source: InscriptionCheck.Source = InscriptionCheck.Source.BUILT_IN,
+                         runes: Boolean = false, reason: String? = null, block: String? = FakeChain.block(100),
+                         found: List<com.sparrowwallet.mobile.crypto.track.Found> = emptyList()) =
+        InscriptionCheck(n.toString(16).padStart(64, '0'), 0, verdict, source, runes, found, reason, block, emptyList())
+
+    /**
+     * Only a result the trace itself proved, at a block kept as final, is kept for a spent coin. Not one an indexer's
+     * "nothing" decided (its trace may have stopped short, and no indexer can speak for a spent coin later), nor a coin
+     * marked as carrying, left unfinished, found inscribed, without a block, or at a block that is not kept.
+     */
+    @Test fun onlyATraceProvenCleanResultAtAKeptBlockIsKept(): Unit = runBlocking {
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        val rows = listOf(
+            spentRow(1),
+            spentRow(2, source = InscriptionCheck.Source.OWN),
+            spentRow(3, source = InscriptionCheck.Source.PUBLIC),
+            spentRow(4, source = InscriptionCheck.Source.YOUR_OWN),
+            spentRow(5, runes = true),
+            spentRow(6, verdict = Verdict.UNCHECKED, reason = com.sparrowwallet.mobile.crypto.track.InscriptionTracer.BUDGET_USED),
+            spentRow(7, verdict = Verdict.INSCRIBED,
+                found = listOf(com.sparrowwallet.mobile.crypto.track.Found("ab".repeat(32) + "i0", 0, null, "ab".repeat(32), 90, 1))),
+            spentRow(8, block = null),
+            spentRow(9, block = FakeChain.block(990))
+        )
+        InscriptionStore(dir, cipher).save(wallet, StoredFile(rows.associateBy { it.outpoint }, blocks = mapOf(100 to FakeChain.block(100))))
+        checker(dir, cipher).doge(FakeChain(), emptyList())
+        val file = InscriptionStore(dir, cipher).loadAll(wallet)!!
+        assertEquals(emptyMap(), file.checks, "spent coins leave the results as before")
+        assertEquals(listOf(rows[0].outpoint, rows[1].outpoint), file.spentClean)
+    }
+
+    /** No more than [InscriptionChecker.SPENT_CLEAN_MAX] results are kept: the oldest go first. */
+    @Test fun theKeptResultsAreCappedOldestFirst(): Unit = runBlocking {
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        val old = (1..InscriptionChecker.SPENT_CLEAN_MAX).map { (0x1000 + it).toString(16).padStart(64, '0') + ":0" }
+        val spent = spentRow(0xee)
+        InscriptionStore(dir, cipher).save(wallet,
+            StoredFile(mapOf(spent.outpoint to spent), blocks = mapOf(100 to FakeChain.block(100)), spentClean = old))
+        checker(dir, cipher).doge(FakeChain(), emptyList())
+        assertEquals(old.drop(1) + spent.outpoint, InscriptionStore(dir, cipher).loadAll(wallet)!!.spentClean)
+    }
+
+    /**
+     * A kept coin that is listed again (the spend that hid it never confirmed) is a coin again: it leaves the kept
+     * results and is checked as any other.
+     */
+    @Test fun aCoinListedAgainLeavesTheKeptResults(): Unit = runBlocking {
+        val chain = FakeChain()
+        val a = oldCoin(chain, 50_000)
+        val other = "dd".repeat(32) + ":1"
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        InscriptionStore(dir, cipher).save(wallet, StoredFile(emptyMap(), spentClean = listOf("$a:0", other)))
+        val result = checker(dir, cipher).doge(chain, listOf(Utxo(a, 0, 100, 50_000)))
+        assertEquals(Verdict.CLEAN, result.getValue("$a:0").verdict)
+        assertEquals(1, chain.rawCalls, "traced, not taken from the kept results")
+        assertEquals(listOf(other), InscriptionStore(dir, cipher).loadAll(wallet)!!.spentClean)
+    }
+
+    /** A run cut off after its first save has already put the spent coin's result with the kept ones, and a later run keeps it. */
+    @Test fun aRunCutOffAfterASaveStillKeepsTheSpentCoinsResult(): Unit = runBlocking {
+        val chain = FakeChain()
+        val parent = dogeLongCoin(chain, 1)
+        val other = oldCoin(chain, 50_000)
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        val first = checker(dir, cipher)
+        first.doge(chain, listOf(Utxo(parent, 0, 5_000_599, 10_000)), deeper = setOf("$parent:0"))
+        val change = chain.add(tx(listOf(parent to 0), listOf(9_000L)), 0)
+        val utxos = listOf(Utxo(change, 0, 0, 9_000), Utxo(other, 0, 100, 50_000))
+
+        //The second coin's read is cancelled; the change's result was saved before it
+        chain.cancelOn = other
+        assertFailsWith<CancellationException> { first.doge(chain, utxos) }
+        val cut = InscriptionStore(dir, cipher).loadAll(wallet)!!
+        assertEquals(setOf("$parent:0", "$change:0"), cut.checks.keys, "the cut-off run drops no row")
+        assertEquals(listOf("$parent:0"), cut.spentClean)
+
+        chain.cancelOn = null
+        checker(dir, cipher).doge(chain, utxos)
+        val done = InscriptionStore(dir, cipher).loadAll(wallet)!!
+        assertEquals(setOf("$change:0", "$other:0"), done.checks.keys)
+        assertEquals(listOf("$parent:0"), done.spentClean)
+    }
+
+    /**
+     * On Litecoin an indexer's "nothing" decides a coin Clean even where its trace stopped short, and a coin checked with
+     * no indexer can stop at such a row and be written Clean by the trace. A result there can so rest on an answer nobody
+     * can ask for again once the coin is spent. So on Litecoin no spent coin's result is kept, and the next coin is traced
+     * through as before.
+     */
+    @Test fun onLitecoinNoSpentCoinsResultIsKept(): Unit = runBlocking {
+        val chain = FakeChain()
+        val k = longCoin(chain, 1)
+        val dir = newDir()
+        val cipher = CheckerCipher()
+        val first = checker(dir, cipher)
+        //ord vouches for the long coin: Clean, though its trace ran out of lookups
+        val ord = FakeIndexer { asked -> asked.associateWith { nothing(it) } }
+        val vouched = first.check(wallet, Coin.LITECOIN, Network.MAINNET, chain, listOf(Utxo(k, 0, 2_500_599, 10_000)),
+            indexer = ord, indexerSource = InscriptionCheck.Source.PUBLIC).getValue("$k:0")
+        assertEquals(Verdict.CLEAN, vouched.verdict)
+        assertEquals(InscriptionCheck.Source.PUBLIC, vouched.source)
+
+        //Its change, mined deep below the tip and checked with no indexer, stops at that row: Clean, and Built-in
+        val x = chain.add(tx(listOf(k to 0), listOf(9_000L)), 2_600_000)
+        val leaning = first.ltc(chain, listOf(Utxo(x, 0, 2_600_000, 9_000))).getValue("$x:0")
+        assertEquals(Verdict.CLEAN, leaning.verdict)
+        assertEquals(InscriptionCheck.Source.BUILT_IN, leaning.source)
+
+        //Spent in turn: nothing is kept, and what it paid, mined and checked cold, is traced through to the long history
+        val y = chain.add(tx(listOf(x to 0), listOf(8_000L)), 0)
+        first.ltc(chain, listOf(Utxo(y, 0, 0, 8_000)))
+        assertEquals(emptyList(), InscriptionStore(dir, cipher).loadAll(wallet)!!.spentClean)
+        chain.heights[y] = 2_699_990
+        val after = checker(dir, cipher).ltc(chain, listOf(Utxo(y, 0, 2_699_990, 8_000))).getValue("$y:0")
+        assertEquals(Verdict.UNCHECKED, after.verdict)
+        assertEquals(com.sparrowwallet.mobile.crypto.track.InscriptionTracer.BUDGET_USED, after.reason)
     }
 
     @Test fun airGappedRunsNothing(): Unit = runBlocking {

@@ -71,6 +71,7 @@ class EsploraBackend(
         var attempt = 0
         while(r.status == 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
             val wait = r.headers["retry-after"]?.trim()?.toLongOrNull()?.coerceIn(1, MAX_RETRY_AFTER_SECONDS) ?: DEFAULT_RETRY_AFTER_SECONDS
+            currentCoroutineContext()[RateLimitNotice]?.onWait?.invoke(wait)
             delay(wait * 1000)
             attempt++
             r = call()

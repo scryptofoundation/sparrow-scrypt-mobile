@@ -71,6 +71,19 @@ class InscriptionStoreTest {
         assertEquals(emptyMap(), store.loadBlocks("none"))
     }
 
+    /** The kept clean results of spent coins round-trip in order; a file written before they existed loads with none, in the same version. */
+    @Test
+    fun spentCleanRoundTripsAndOldFilesLoadWithout() {
+        val dir = java.nio.file.Files.createTempDirectory("insc").toFile()
+        val cipher = MemoryCipher()
+        val store = InscriptionStore(dir, cipher)
+        val kept = listOf("cd".repeat(32) + ":1", "ab".repeat(32) + ":0")
+        store.save("w", StoredFile(emptyMap(), spentClean = kept))
+        assertEquals(kept, store.loadAll("w")!!.spentClean)
+        File(dir, "old.bin").writeBytes(cipher.seal("""{"v":1,"checks":{}}""".encodeToByteArray()))
+        assertEquals(emptyList(), store.loadAll("old")!!.spentClean)
+    }
+
     /** The MWEB peg-out flag round-trips; a file written before it existed loads with it unknown, in the same version. */
     @Test
     fun mwebPegOutRoundTripsAndOldRowsLoadWithoutIt() {

@@ -49,7 +49,9 @@ object PublicServers {
                 tls("elecx2.kmsoftware.org", 3342)
             )
             Coin.BELLSCOIN -> listOf(esplora("https://api.nintondo.io"))
-            Coin.PEPECOIN -> listOf(esplora("https://peppool.space/api"))
+            // peppool.space answers 15 requests a minute (x-ratelimit-limit), which kept a send on "checking coins" for
+            // minutes; Nintondo's API (also the Pepecoin inscriptions server) showed no limit (checked 2026-12-17)
+            Coin.PEPECOIN -> listOf(esplora("https://pepe-mainnet-api.nintondo.io"), esplora("https://peppool.space/api"))
             Coin.LUCKYCOIN -> listOf(esplora("https://luckyscan.org/api"))
             // junk-api.s3na.xyz broadcasts (verified 2026-11-03); explorer.junk-coin.com serves reads only
             Coin.JUNKCOIN -> listOf(esplora("https://junk-api.s3na.xyz"), esplora("https://explorer.junk-coin.com/api"))
@@ -64,10 +66,13 @@ object PublicServers {
 
     fun forNetwork(network: Network): List<WalletRepository.ServerSettings> = forCoin(Coin.LITECOIN, network)
 
-    /** The list with the last server that worked moved to the front. */
+    /** Hosts that rate-limit hard: kept as fallbacks, never moved to the front for having worked last. */
+    private val rateLimited = setOf("peppool.space")
+
+    /** The list with the last server that worked moved to the front, unless that server is [rateLimited]. */
     fun ordered(coin: Coin, network: Network, lastGoodHost: String?): List<WalletRepository.ServerSettings> {
         val all = forCoin(coin, network)
-        val last = all.firstOrNull { it.host == lastGoodHost } ?: return all
+        val last = all.firstOrNull { it.host == lastGoodHost && it.host !in rateLimited } ?: return all
         return listOf(last) + (all - last)
     }
 

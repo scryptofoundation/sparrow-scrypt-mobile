@@ -10,7 +10,10 @@ import com.sparrowwallet.mobile.crypto.ScriptType
 import com.sparrowwallet.mobile.crypto.Scripts
 import com.sparrowwallet.mobile.crypto.TxBuilder
 import com.sparrowwallet.mobile.crypto.toHex
+import com.sparrowwallet.mobile.electrum.Balance
+import com.sparrowwallet.mobile.electrum.UsedAddresses
 import com.sparrowwallet.mobile.electrum.Utxo
+import com.sparrowwallet.mobile.electrum.WalletSnapshot
 import com.sparrowwallet.mobile.electrum.WalletScanner
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -217,6 +220,7 @@ class WalletParamsTest {
         val (_, both) = pay(60_000)
         assertEquals(listOf("11", "33", "22").map { it.repeat(32) + ":0" }, both) // every Clean coin, then the largest Unchecked
         assertEquals(1, tiers.uncheckedIn(both))
+        assertEquals(listOf("22".repeat(32) + ":0"), tiers.uncheckedOf(both)) // the one the review checks
         assertEquals(0, tiers.heldIn(both))
 
         //Held coins stay out of a payment the other coins cannot cover
@@ -392,5 +396,20 @@ class WalletParamsTest {
         assertEquals(1_000L, coins.maturing)
         assertTrue(spendableAt(tip = 100, height = 31, minConfirmations = 6, coinbaseMaturity = 70))
         assertFalse(spendableAt(tip = 100, height = 32, minConfirmations = 6, coinbaseMaturity = 70))
+    }
+
+    /** Send reuses the addresses of Home's sync only while that sync is recent and recorded them; else it walks again. */
+    @Test
+    fun sendReusesOnlyARecentSyncsAddresses() {
+        val used = UsedAddresses(receive = listOf(0, 3), change = listOf(1))
+        val synced = WalletSnapshot(Balance(1, 0), emptyList(), 4, used)
+        val now = 10_000_000L
+        assertEquals(used, reusableAddresses(synced, now - 60_000, now))
+        assertEquals(used, reusableAddresses(synced, now - SEND_REUSES_SYNC_MS, now))
+        assertNull(reusableAddresses(synced, now - SEND_REUSES_SYNC_MS - 1, now), "too old")
+        assertNull(reusableAddresses(synced, null, now), "no time recorded")
+        assertNull(reusableAddresses(null, now, now), "no sync")
+        assertNull(reusableAddresses(synced.copy(used = null), now, now), "a sync that did not record its addresses")
+        assertNull(reusableAddresses(synced, now + 1, now), "a clock that went back")
     }
 }

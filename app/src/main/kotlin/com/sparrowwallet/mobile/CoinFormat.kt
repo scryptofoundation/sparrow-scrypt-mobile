@@ -26,6 +26,9 @@ internal fun formatUsdPrice(price: Double): String {
     return "$" + rounded.setScale(maxOf(rounded.scale(), 2)).toPlainString()
 }
 
+/** The price of one coin, worded so the figure is not read as a balance ("1 DINGO = $0.0000118"). */
+internal fun formatCoinPrice(coin: Coin, price: Double): String = "1 ${coin.ticker} = ${formatUsdPrice(price)}"
+
 /** Parses a positive decimal amount into the smallest unit exactly, or null. */
 internal fun parseAmount(text: String): Long? =
     try {
@@ -37,13 +40,18 @@ internal fun parseAmount(text: String): Long? =
 
 /**
  * A warning when the address is equally valid on other coins (Dogecoin and Dingocoin share
- * every address byte), so the user checks that the recipient expects this coin.
+ * every address byte), so the user checks it was given for this coin. It shows for every such
+ * address, the user's own included, so it says why it is there, what is being sent and what to check.
  */
 internal fun sendWarning(coin: Coin, network: Network, address: String): String? {
     val others = Addresses.coinsSharingEncoding(address, ChainParams.of(coin, network))
     if(others.isEmpty()) return null
     val names = others.map { it.displayName }
     val listed = if(names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " and " + names.last()
-    return "This address is also valid on $listed. " +
-        "Check that the recipient expects ${coin.displayName}."
+    val name = coin.displayName
+    return "$listed addresses look the same as $name ones, so this phone cannot tell which coin an address is for. " +
+        "You are sending $name. Make sure you were given a $name address: coins sent to another coin's address may be lost."
 }
+
+/** The tick box under [sendWarning]: Send stays off until it is ticked. */
+internal fun sendWarningTick(coin: Coin): String = "This is a ${coin.displayName} address"

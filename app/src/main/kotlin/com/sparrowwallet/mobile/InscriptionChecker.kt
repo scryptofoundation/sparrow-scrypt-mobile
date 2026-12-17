@@ -17,6 +17,7 @@ import com.sparrowwallet.mobile.electrum.indexer.Indexers
 import com.sparrowwallet.mobile.electrum.SocksProxy
 import com.sparrowwallet.mobile.electrum.WalletScanner
 import com.sparrowwallet.mobile.electrum.indexer.InscriptionIndexer
+import com.sparrowwallet.mobile.electrum.inscriptions.CheckPolicy
 import com.sparrowwallet.mobile.electrum.inscriptions.InscriptionCheck
 import com.sparrowwallet.mobile.electrum.inscriptions.TrackerRun
 import kotlinx.coroutines.CoroutineScope
@@ -77,7 +78,7 @@ class InscriptionChecker(
                               val marks: Map<String, KeptMark> = emptyMap(), val asked: Map<String, Long> = emptyMap(),
                               val lost: Boolean = false, val lastUnreachable: Boolean? = null, val lastRunAt: Long? = null,
                               val lostCoins: Set<String> = emptySet(), val askedFor: String? = null, val lastPartial: Boolean? = null,
-                              val unavailable: Boolean = false)
+                              val unavailable: Boolean = false, val spentClean: List<String> = emptyList())
 
     /** Stored results by wallet file name, loaded once and replaced after each run. */
     private val memory = ConcurrentHashMap<String, Stored>()
@@ -119,7 +120,7 @@ class InscriptionChecker(
         val file = load.file
         val loaded = Stored(file?.checks ?: emptyMap(), file != null, file?.blocks ?: emptyMap(), file?.marks ?: emptyMap(),
             file?.asked ?: emptyMap(), file?.lost ?: false, file?.lastUnreachable, file?.lastRunAt, file?.lostCoins ?: emptySet(),
-            file?.askedFor, file?.lastPartial)
+            file?.askedFor, file?.lastPartial, spentClean = file?.spentClean ?: emptyList())
         loaded.lastUnreachable?.let {
             statusFlow(key).compareAndSet(null, CheckStatus(loaded.checks.size, loaded.checks.size, it, running = false,
                 indexerPartial = loaded.lastPartial == true))
@@ -147,6 +148,30 @@ class InscriptionChecker(
             publishDeeper(key)
         }
         jobs[key]?.cancel()
+    }
+
+    /**
+     * Whether a run holds the wallet (its check or a Check deeper), or one waits for it: a queued Check deeper, or a
+     * check a deeper run displaced.
+     */
+    fun isBusy(walletName: String): Boolean {
+        val key = key(walletName)
+        return synchronized(deeperLock) {
+            key in running || deeperQueues[key]?.waiting?.isNotEmpty() == true || reruns.containsKey(key)
+        }
+    }
+
+    /** Suspends until no run goes or waits for the wallet (see [isBusy]). The runs are the checker's: this only waits. */
+    suspend fun awaitIdle(walletName: String) {
+        val key = key(walletName)
+        while(true) {
+            jobs[key]?.join()
+            if(!isBusy(walletName)) {
+                return
+            }
+            //between one run ending and the run it starts (a queued Check deeper, a displaced check), or a run with no job here
+            kotlinx.coroutines.delay(25)
+        }
     }
 
     /** The wallet's run as (done, total) coins while one goes, whoever started it; null otherwise. */
@@ -438,6 +463,9 @@ class InscriptionChecker(
                 val stamp = { check: InscriptionCheck ->
                     stamped(check, stored[check.outpoint], storedMarks[check.outpoint], listed, positions, outputs, overCap, lostApplies)
                 }
+                //Clean results kept for coins no longer listed (see [spentCleanAfter]): worked out before the first save, which
+                //replaces the kept block hashes they are judged by
+                val spentClean = spentCleanAfter(coin, storedEntry, listed.keys)
                 //What the file holds: the stored rows, each replaced by the coin's new result once decided
                 val saved = LinkedHashMap(stored)
                 val report = { done: Int, total: Int ->
@@ -451,11 +479,12 @@ class InscriptionChecker(
                     }
                     val run = TrackerRun.run(
                         coin, network, caches.computeIfAbsent(chain) { TxCache() }, BackendChainSource(backend), coins, stored,
-                        answers, answeredBy, deeper, TrackerRun.RUN_BUDGET, timeUp, { outpoint, decided ->
+                        answers, answeredBy, deeper, spentClean.toSet(), TrackerRun.RUN_BUDGET, timeUp, { outpoint, decided ->
                             val check = stamp(decided)
                             if(saved[outpoint] != check) {
                                 saved[outpoint] = check
-                                persist(walletName, key, epoch, storedEntry.copy(checks = HashMap(saved), checked = true, blocks = keep))
+                                persist(walletName, key, epoch,
+                                    storedEntry.copy(checks = HashMap(saved), checked = true, blocks = keep, spentClean = spentClean))
                             }
                         }, report
                     )
@@ -469,8 +498,10 @@ class InscriptionChecker(
                     val inMemory = memory[key]
                     if(checks != saved || inMemory?.checked != true || inMemory.blocks != keep || inMemory.marks != marks ||
                         inMemory.asked != unknownAt || inMemory.askedFor != askedFor || inMemory.lost || inMemory.lostCoins != lostCoins ||
-                        inMemory.lastUnreachable != unreachable || (inMemory.lastPartial == true) != partial) {
-                        finalState = Stored(checks, true, keep, marks, unknownAt, false, unreachable, now(), lostCoins, askedFor, partial)
+                        inMemory.lastUnreachable != unreachable || (inMemory.lastPartial == true) != partial ||
+                        inMemory.spentClean != spentClean) {
+                        finalState = Stored(checks, true, keep, marks, unknownAt, false, unreachable, now(), lostCoins, askedFor, partial,
+                            spentClean = spentClean)
                         persist(walletName, key, epoch, finalState!!)
                     } else {
                         finalState = inMemory
@@ -767,10 +798,45 @@ class InscriptionChecker(
                 return
             }
             store.save(stored(walletName), StoredFile(state.checks, state.blocks, state.marks, state.asked, state.lost,
-                state.lastUnreachable, state.lastRunAt, state.lostCoins, state.askedFor, state.lastPartial))
+                state.lastUnreachable, state.lastRunAt, state.lostCoins, state.askedFor, state.lastPartial, state.spentClean))
             memory[key] = state
         }
     }
+
+    /**
+     * The Clean results kept for coins that are no longer listed, as outpoints, oldest first: those kept before, then the
+     * rows of [entry] whose coin is not in [listed] and which [keptWhenSpent] allows. A coin listed again is a coin again and
+     * leaves them; past [SPENT_CLEAN_MAX] the oldest go.
+     *
+     * A run that reaches a kept outpoint stops there (see [TrackerRun.run]), so the change of a checked coin is decided by
+     * reading its own transaction and its parents', not the parent's whole history again. Before this a spent coin's row
+     * was only dropped, and its change, checked again once mined, was traced from the start.
+     *
+     * None are kept on a chain where an indexer's "nothing" can decide a coin ([indexerMayVouch], Litecoin). There a row
+     * the trace wrote Clean may have stopped at a row the indexer decided over a trace cut short, so it can rest on an
+     * answer that nobody can ask for again once the coins are spent. Elsewhere every Clean row is the trace's own
+     * conclusion all the way down, which is what makes it safe to keep.
+     */
+    private fun spentCleanAfter(coin: Coin, entry: Stored, listed: Set<String>): List<String> {
+        if(indexerMayVouch(coin)) {
+            return emptyList()
+        }
+        val finalBlocks = entry.blocks.values.toSet()
+        val kept = LinkedHashSet(entry.spentClean)
+        kept.addAll(entry.checks.values.filter { it.outpoint !in listed && keptWhenSpent(it, finalBlocks) }.map { it.outpoint }.sorted())
+        kept.removeAll(listed)
+        return kept.toList().takeLast(SPENT_CLEAN_MAX)
+    }
+
+    /**
+     * Whether a spent coin's row may stand for its units from now on, on a chain where rows are kept at all (see
+     * [spentCleanAfter]). Only a Clean, complete row that does not name an indexer as its source, at a block whose hash is
+     * among [finalBlocks], the hashes kept as deep enough not to change (see [keptBlocks]). Nothing reads a spent coin's
+     * block again, so a row at any other block is not kept.
+     */
+    private fun keptWhenSpent(check: InscriptionCheck, finalBlocks: Set<String>): Boolean =
+        check.verdict == Verdict.CLEAN && CheckPolicy.complete(check) && check.source !in INDEXER_SOURCES &&
+            check.blockHash != null && check.blockHash in finalBlocks
 
     /**
      * The block hashes to keep with the results: those of [heights] still in use that were kept before, plus the ones
@@ -803,6 +869,9 @@ class InscriptionChecker(
     companion object {
         /** How far below the tip a block must be for its hash to be kept with the results. */
         const val DEEP_BLOCKS = 100
+
+        /** How many clean results of spent coins are kept (see [StoredFile.spentClean]); the oldest go first. */
+        const val SPENT_CLEAN_MAX = 500
 
         /**
          * How long a holds-only indexer's "unknown" for a coin stands before the coin is asked again: 6 hours (a run every

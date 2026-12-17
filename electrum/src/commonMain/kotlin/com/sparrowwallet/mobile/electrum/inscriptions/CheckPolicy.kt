@@ -66,7 +66,7 @@ object CheckPolicy {
         }
 
         val source = if(trace.usedChain) InscriptionCheck.Source.BUILT_IN else InscriptionCheck.Source.OWN
-        if(trace.verdict == Verdict.CLEAN && creatingTx != null && (CarrierScan.hasRunestone(creatingTx) || CarrierScan.hasDunestone(creatingTx))) {
+        if(trace.verdict == Verdict.CLEAN && creatingTx != null && CarrierScan.writesTokens(creatingTx)) {
             return InscriptionCheck(txid, vout, Verdict.UNCHECKED, source, false, emptyList(), MAY_CARRY_RUNES, blockHash, emptyList())
         }
         //An Inscribed trace that stopped short keeps its reason and open pieces: it is not complete, and resumes

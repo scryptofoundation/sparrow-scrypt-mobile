@@ -72,6 +72,8 @@ class WalletRepository(context: Context) {
             legacy.delete()
         }
         PriceService.proxyFor = { coin -> priceProxy(coin) }
+        com.sparrowwallet.mobile.electrum.SelfSignedPins.store =
+            CertificatePins(context.getSharedPreferences("certificate_pins", Context.MODE_PRIVATE))
     }
 
     /** The proxy a coin's price requests go through: the coin's own, mainnet's first, else test mode's. */
@@ -433,6 +435,18 @@ class WalletRepository(context: Context) {
     /** The wallet's last or current check run (see [CheckStatus]), for the Collectibles header. */
     fun inscriptionStatus(data: VaultData): kotlinx.coroutines.flow.StateFlow<CheckStatus?>? =
         sessionNames[data]?.let { inscriptionChecker.status(it) }
+
+    /** Whether a check run goes or waits for the wallet (see [InscriptionChecker.isBusy]); false for one not open in this session. */
+    fun inscriptionCheckBusy(data: VaultData): Boolean = sessionNames[data]?.let { inscriptionChecker.isBusy(it) } == true
+
+    /** Suspends until no check run goes or waits for the wallet. The runs are the app's: leaving the caller's screen stops none. */
+    suspend fun awaitInscriptionChecks(data: VaultData) {
+        sessionNames[data]?.let { inscriptionChecker.awaitIdle(it) }
+    }
+
+    /** Whether a Check deeper may be asked for this wallet's coins (see [deeperCheckAllowed]). */
+    fun deeperCheckOffered(data: VaultData): Boolean =
+        sessionNames[data] != null && deeperCheckAllowed(coin(data), data.scriptType, NetworkPolicy.blocked)
 
     /** The outpoints a Check deeper was asked for and has not finished (see [InscriptionChecker.deeperQueued]). */
     fun deeperQueued(data: VaultData): kotlinx.coroutines.flow.StateFlow<Set<String>>? =
@@ -854,9 +868,21 @@ class WalletRepository(context: Context) {
     private suspend fun scanCoins(client: ChainBackend, data: VaultData, account: HDKey, scriptType: ScriptType): Pair<WalletScanner.UtxoScan, Long> {
         lastScan.fresh(data, System.currentTimeMillis())?.let { return it }
         val tip = client.tipHeight()
-        val scan = WalletScanner(client, scriptType).utxos(account, checkCoinbaseAbove = coinbaseCheckAbove(data, tip))
+        val scan = freshScan(client, data, account, scriptType, tip)
         lastScan.put(data, scan, tip, System.currentTimeMillis())
         return scan to tip
+    }
+
+    /**
+     * A new coin scan at [tip]. After a recent sync ([reusableAddresses]) only the addresses it found used and the
+     * receive addresses handed out are asked for coins; otherwise every address is walked, which on a rate-limited
+     * server (peppool.space, 15 requests a minute) takes minutes.
+     */
+    private suspend fun freshScan(client: ChainBackend, data: VaultData, account: HDKey, scriptType: ScriptType, tip: Long): WalletScanner.UtxoScan {
+        val scanner = WalletScanner(client, scriptType)
+        val used = reusableAddresses(snapshotCache[data], snapshotAt[data], System.currentTimeMillis())
+        return if(used != null) scanner.utxosAt(account, used, coinbaseCheckAbove(data, tip), receiveShownTo(data))
+               else scanner.utxos(account, checkCoinbaseAbove = coinbaseCheckAbove(data, tip))
     }
 
     /** Transactions never change, so the ones read to decide held coins are kept for the session. */
@@ -900,13 +926,8 @@ class WalletRepository(context: Context) {
         val setting = inscriptionSetting(coin, network)
         val proxy = indexerProxy(serverSettings(coin, network))
         return classifySend(ready, results, coin, network, setting, proxy, indexerReaders, NetworkPolicy.blocked,
-            { utxo -> creatingTx(client, utxo.txHash)?.let { CarrierScan.hasRunestone(it) || CarrierScan.hasDunestone(it) } == true },
-            { utxo -> localMayCarry(coin, client, utxo) }, marks, generation)
-    }
-
-    private suspend fun localMayCarry(coin: Coin, client: ChainBackend, utxo: com.sparrowwallet.mobile.electrum.Utxo): Boolean {
-        if(utxo.value in CarrierScan.postage(coin)) return true
-        return CarrierScan.mayCarry(coin, creatingTx(client, utxo.txHash), utxo.txPos, utxo.value)
+            { utxo -> sendWritesTokens { creatingTx(client, utxo.txHash) } },
+            { utxo -> sendLocalMayCarry(coin, utxo) { creatingTx(client, utxo.txHash) } }, marks, generation)
     }
 
     private suspend fun creatingTx(client: ChainBackend, txid: String): RawTx.Parsed? =
@@ -936,6 +957,19 @@ class WalletRepository(context: Context) {
     /** The same key from the account xpub alone, as the background worker holds it. */
     private fun receiveShownKey(xpub: String): String = "receiveShown." + sha256(xpub.encodeToByteArray()).toHex().take(16)
 
+    private val receiveIndexes = ReceiveIndexes(prefs)
+
+    /** The account's part of [receiveShownKey], which [receiveIndexes] keeps its own value under. */
+    private fun accountHash(data: VaultData): String = receiveShownKey(data).removePrefix("receiveShown.")
+
+    /** The next unused receive index: this session's sync, else the last one this phone made, else the first address. */
+    fun nextReceiveIndex(data: VaultData): Int =
+        receiveStart(cachedSnapshot(data)?.firstUnusedReceiveIndex, receiveIndexes.remembered(accountHash(data)))
+
+    /** What to say beside [nextReceiveIndex] while no sync of this session has confirmed it; null once one has. */
+    fun nextReceiveNote(data: VaultData): String? =
+        receiveNote(cachedSnapshot(data)?.firstUnusedReceiveIndex, receiveIndexes.remembered(accountHash(data)))
+
     /** One past the highest receive index the Receive screen has shown; the sync keeps all of those watched. */
     fun receiveShownTo(data: VaultData): Int = prefs.getInt(receiveShownKey(data), 0)
 
@@ -949,7 +983,8 @@ class WalletRepository(context: Context) {
         withBackend(coin(data), network(data)) {
             WalletScanner(it, scriptType(data)).sync(account, watchReceiveTo = receiveShownTo(data), onProgress = onProgress)
         }
-            .also { snapshotCache[data] = it; snapshotAt[data] = System.currentTimeMillis(); recordTotal(data, it.balance.total) }
+            .also { snapshotCache[data] = it; snapshotAt[data] = System.currentTimeMillis(); recordTotal(data, it.balance.total)
+                receiveIndexes.remember(accountHash(data), it.firstUnusedReceiveIndex) }
 
     // ---- Sending ----
 
@@ -966,7 +1001,9 @@ class WalletRepository(context: Context) {
         /** How many held coins (included by the user) it spends; the review says so. */
         val held: Int = 0,
         /** The coins it spends, as outpoints, so Sign externally can tell its PSBT spends the same ones. */
-        val inputs: List<String> = emptyList()
+        val inputs: List<String> = emptyList(),
+        /** Those of [inputs] not checked for inscriptions, which the review checks itself (see [ReviewCheck]). */
+        val uncheckedInputs: List<String> = emptyList()
     )
 
     /** Returns a user-facing error for an unusable destination address, or null if it's fine. */
@@ -1002,7 +1039,8 @@ class WalletRepository(context: Context) {
                 amountLitoshis, feeRate, changeScript,
                 sendMax, params, keepOrder = true, chainTip = tip)
             val spent = spentOutpoints(built.tx)
-            SendPreview(toAddress, built.amount, built.fee, feeRate, built.tx.txid(), built.hex(), tiers.uncheckedIn(spent), tiers.heldIn(spent), spent)
+            SendPreview(toAddress, built.amount, built.fee, feeRate, built.tx.txid(), built.hex(), tiers.uncheckedIn(spent), tiers.heldIn(spent), spent,
+                tiers.uncheckedOf(spent))
         }
     }
 
@@ -1239,12 +1277,15 @@ class WalletRepository(context: Context) {
     suspend fun currentFeeRate(coin: Coin, network: Network): Long =
         withBackend(coin, network) { clampFeeRate(coin, it.feeRate(2)) }
 
-    /** Spendable utxo values (confirmation rule applied), largest first — for live estimates. */
+    /**
+     * Spendable utxo values (confirmation rule applied), largest first, for live estimates. The coins come from
+     * [freshScan].
+     */
     suspend fun sendCoins(data: VaultData, account: HDKey): SendCoins =
         withBackend(coin(data), network(data)) { client ->
             val tip = client.tipHeight()
             val coin = coin(data)
-            val scan = WalletScanner(client, scriptType(data)).utxos(account, checkCoinbaseAbove = coinbaseCheckAbove(data, tip))
+            val scan = freshScan(client, data, account, scriptType(data), tip)
             lastScan.put(data, scan, tip, System.currentTimeMillis())
             val network = network(data)
             val states = classifyCoins(client, data, scan, tip)
@@ -1501,7 +1542,8 @@ class WalletRepository(context: Context) {
                     toAddress, amount,
                     built.fee + mwebFee, // public fee (incl HogEx allowance) + mweb fee
                     feeRate, built.tx.txid(), built.hex(),
-                    unchecked = tiers.uncheckedIn(spentOutpoints(built.tx)), inputs = spentOutpoints(built.tx)
+                    unchecked = tiers.uncheckedIn(spentOutpoints(built.tx)), inputs = spentOutpoints(built.tx),
+                    uncheckedInputs = tiers.uncheckedOf(spentOutpoints(built.tx))
                 )
             }
             val shortfall = requiredFee - (built.fee + mwebFee)

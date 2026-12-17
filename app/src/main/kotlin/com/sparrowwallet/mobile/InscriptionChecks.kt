@@ -258,7 +258,15 @@ inline fun indexerCarries(serverAnswer: Boolean?, tokensIndexed: Boolean = true,
  * coin has one. Read it after the pass's outputs call succeeded: ord's reader re-reads its status on each call.
  */
 fun runesAwareIndexer(coin: Coin, indexer: InscriptionIndexer?): Boolean =
-    coin == Coin.LITECOIN && indexer != null && indexer.runesAware
+    indexerMayVouch(coin) && indexer != null && indexer.runesAware
+
+/**
+ * Whether any indexer's "nothing" can decide a coin Clean on [coin]'s chain: only where a reader can be runes-aware (see
+ * [runesAwareIndexer]), which is Litecoin. There a Clean row may be the indexer's word over a trace cut short, or the
+ * trace of a later coin that stopped at such a row. On every other chain a Clean row is the trace's own conclusion, down
+ * to the rows it stopped at.
+ */
+fun indexerMayVouch(coin: Coin): Boolean = coin == Coin.LITECOIN
 
 /**
  * What Send makes of one indexer [output] for the coin at [outpoint]: true when it carries anything (inscriptions, runes
@@ -521,6 +529,24 @@ internal suspend fun classifySend(ready: Map<String, com.sparrowwallet.mobile.el
         com.sparrowwallet.mobile.crypto.track.ChainRules.hasRuneLikeTokens(coin), answers.runesAware,
         { op -> indexerCarries(answers.of(op), answers.tokensIndexed) { writesTokens(ready.getValue(op)) } }
     ) { op -> localMayCarry(ready.getValue(op)) }
+}
+
+/**
+ * Send's [classifySend] writesTokens: whether the coin's [creatingTx] (null when the server cannot give it) writes a
+ * runestone or dunestone ([com.sparrowwallet.mobile.crypto.CarrierScan.writesTokens]).
+ */
+internal suspend fun sendWritesTokens(creatingTx: suspend () -> com.sparrowwallet.mobile.crypto.RawTx.Parsed?): Boolean =
+    creatingTx()?.let { com.sparrowwallet.mobile.crypto.CarrierScan.writesTokens(it) } == true
+
+/**
+ * Send's [classifySend] localMayCarry: the coin's value is its chain's postage, or its [creatingTx] marks its outputs
+ * (an inscription, a runestone or a dunestone; [com.sparrowwallet.mobile.crypto.CarrierScan.mayCarry]). A postage value
+ * needs no transaction read; a transaction the server cannot give leaves the value rule.
+ */
+internal suspend fun sendLocalMayCarry(coin: Coin, utxo: com.sparrowwallet.mobile.electrum.Utxo,
+                                       creatingTx: suspend () -> com.sparrowwallet.mobile.crypto.RawTx.Parsed?): Boolean {
+    if(utxo.value in com.sparrowwallet.mobile.crypto.CarrierScan.postage(coin)) return true
+    return com.sparrowwallet.mobile.crypto.CarrierScan.mayCarry(coin, creatingTx(), utxo.txPos, utxo.value)
 }
 
 /** The kept-mark reason on a row Send builds for a listed coin that has only its kept mark. */

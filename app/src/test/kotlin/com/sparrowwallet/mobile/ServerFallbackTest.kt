@@ -56,7 +56,9 @@ class ServerFallbackTest {
         assertTrue(PublicServers.forCoin(Coin.DOGECOIN, Network.MAINNET).last().allowSelfSigned)
         assertEquals(listOf("seed1.dingocoin.com", "seed3.dingocoin.com", "elecx2.kmsoftware.org"), hosts(Coin.DINGOCOIN, Network.MAINNET))
         assertEquals(listOf("https://api.nintondo.io"), PublicServers.forCoin(Coin.BELLSCOIN, Network.MAINNET).map { it.esploraUrl })
-        assertEquals(listOf("https://peppool.space/api"), PublicServers.forCoin(Coin.PEPECOIN, Network.MAINNET).map { it.esploraUrl })
+        // Nintondo first: peppool.space answers 15 requests a minute, which kept Send on "checking coins" for minutes
+        assertEquals(listOf("https://pepe-mainnet-api.nintondo.io", "https://peppool.space/api"),
+            PublicServers.forCoin(Coin.PEPECOIN, Network.MAINNET).map { it.esploraUrl })
         assertEquals(listOf("https://luckyscan.org/api"), PublicServers.forCoin(Coin.LUCKYCOIN, Network.MAINNET).map { it.esploraUrl })
         // The broadcasting server first: explorer.junk-coin.com serves reads only
         assertEquals(listOf("https://junk-api.s3na.xyz", "https://explorer.junk-coin.com/api"),
@@ -101,5 +103,15 @@ class ServerFallbackTest {
         assertEquals(BackendKind.ESPLORA, serverKindFor(Coin.DOGECOIN, esplora))
         assertNull(ServerFields(BackendKind.ELECTRUM, host = " ", port = "50002").settings())
         assertNull(ServerFields(BackendKind.ESPLORA, esploraUrl = "ftp://x").settings())
+    }
+
+    /** A rate-limited server that worked last is not moved to the front: it stays the fallback it is listed as. */
+    @Test fun aRateLimitedServerIsNotMovedToTheFront() {
+        fun first(lastGood: String?) = PublicServers.ordered(Coin.PEPECOIN, Network.MAINNET, lastGood).first().host
+        assertEquals("pepe-mainnet-api.nintondo.io", first("peppool.space"))
+        assertEquals("pepe-mainnet-api.nintondo.io", first(null))
+        assertEquals("junk-api.s3na.xyz", PublicServers.ordered(Coin.JUNKCOIN, Network.MAINNET, "junk-api.s3na.xyz").first().host)
+        assertEquals("explorer.junk-coin.com", PublicServers.ordered(Coin.JUNKCOIN, Network.MAINNET, "explorer.junk-coin.com").first().host,
+            "any other server that worked last still goes first")
     }
 }

@@ -69,6 +69,7 @@ internal fun OtherWalletRestoreScreen(
             label = { Text("Wallet name") }, placeholder = { Text(defaultName) },
             modifier = Modifier.fillMaxWidth()
         )
+        SecretOnScreen()
         OutlinedTextField(
             value = phrase, onValueChange = { phrase = it; error = null },
             label = { Text("Recovery phrase from ${app.name}") }, keyboardOptions = SeedKeyboard,

@@ -15,12 +15,23 @@ data class TxSummary(
     val height: Int,          // <= 0 means unconfirmed
     val timestamp: Long?,     // unix seconds, null while unconfirmed
     val delta: Long,          // net litoshis in(+)/out(-) of this wallet
-    val confirmations: Int
+    val confirmations: Int,
+    /**
+     * Set when the transaction only moved the wallet's own coins: every input spends one of its coins and every output
+     * pays one of its addresses, so [delta] is the fee alone. The amount paid to its receive addresses, or the whole of
+     * the outputs when none of them is a receive address. Null for any other transaction.
+     */
+    val movedToSelf: Long? = null
 )
+
+/** The indexes of the receive and change addresses a sync found with any history, lowest first. */
+data class UsedAddresses(val receive: List<Int>, val change: List<Int>)
 
 /** Everything the Home screen needs from one server round-trip. */
 data class WalletSnapshot(
     val balance: Balance,
     val history: List<TxSummary>,
-    val firstUnusedReceiveIndex: Int
+    val firstUnusedReceiveIndex: Int,
+    /** The addresses this sync found used, so Send can ask for coins on those alone; null when not known. */
+    val used: UsedAddresses? = null
 )

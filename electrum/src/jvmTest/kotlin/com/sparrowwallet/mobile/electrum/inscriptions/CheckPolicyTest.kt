@@ -2,6 +2,7 @@ package com.sparrowwallet.mobile.electrum.inscriptions
 
 import com.sparrowwallet.mobile.crypto.RawTx
 import com.sparrowwallet.mobile.crypto.TxOutput
+import com.sparrowwallet.mobile.crypto.hexToBytes
 import com.sparrowwallet.mobile.crypto.track.ChainTx
 import com.sparrowwallet.mobile.crypto.track.Found
 import com.sparrowwallet.mobile.crypto.track.Piece
@@ -172,6 +173,30 @@ class CheckPolicyTest {
         val check = decide(null, trace(Verdict.CLEAN, usedChain = true), creatingTx = dunestone)
         assertEquals(Verdict.UNCHECKED, check.verdict)
         assertEquals("May carry runes", check.reason)
+    }
+
+    /**
+     * Every dunestone form the desktop recognises makes a Clean trace "may carry runes": a non-minimal push of "D" and the
+     * real Dogecoin dunestones under vectors/dunes. An unindexed answer is no answer, so it changes nothing. An OP_RETURN
+     * that is not a dunestone leaves the trace Clean.
+     */
+    @Test fun cleanTraceWithAnyDunestoneFormIsUnchecked() {
+        val p2pkh = "76a914${"11".repeat(20)}88ac".hexToBytes()
+        val real = listOf("etching-billiondollardog.txt", "transfer-onedunelambo.txt").map { name ->
+            RawTx.parse(java.io.File("../vectors/dunes/$name").readLines().single { it.isNotBlank() && !it.startsWith("#") }.trim().hexToBytes())
+        }
+        val forms = listOf("6a4c0144", "6a4d010044", "6a4e0100000044").map { tx(hash(3), p2pkh, it.hexToBytes()) } + real
+        for(creating in forms) {
+            for(answer in listOf(null, answer(indexed = false))) {
+                val check = decide(answer, trace(Verdict.CLEAN, usedChain = true), creatingTx = creating)
+                assertEquals(Verdict.UNCHECKED, check.verdict, creating.txid)
+                assertEquals(CheckPolicy.MAY_CARRY_RUNES, check.reason, creating.txid)
+                assertFalse(check.runes)
+            }
+        }
+        for(script in listOf("6a0145", "6a024400", "6a4c0145")) {
+            assertEquals(Verdict.CLEAN, decide(null, trace(Verdict.CLEAN, usedChain = true), creatingTx = tx(hash(3), p2pkh, script.hexToBytes())).verdict, script)
+        }
     }
 
     @Test fun runestoneDoesNotTouchANonCleanTraceOrACleanTraceWithoutOne() {

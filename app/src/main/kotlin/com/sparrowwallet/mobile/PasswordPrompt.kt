@@ -91,10 +91,12 @@ internal class PasswordPromptState {
 internal fun PasswordPrompt(state: PasswordPromptState, title: String, confirm: String, onConfirm: (String) -> Unit, text: String? = null) {
     if(!state.open) return
     AlertDialog(
+        properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
         onDismissRequest = { state.dismiss() },
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SecretOnScreen()
                 text?.let { Text(it) }
                 OutlinedTextField(
                     value = state.typed, onValueChange = { state.typed = it },

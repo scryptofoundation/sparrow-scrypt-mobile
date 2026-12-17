@@ -20,11 +20,19 @@ class WalletScannerTest {
         val utxos = HashMap<String, List<Utxo>>()
         val txs = HashMap<String, TxDetail>()
         val txRequests = ArrayList<String>()
+        val historyRequests = ArrayList<String>()
+        val unspentRequests = ArrayList<String>()
 
         override suspend fun connect() {}
         override suspend fun balance(script: ByteArray) = balances[script.toHex()] ?: Balance(0, 0)
-        override suspend fun history(script: ByteArray) = histories[script.toHex()] ?: emptyList()
-        override suspend fun unspent(script: ByteArray) = utxos[script.toHex()] ?: emptyList()
+        override suspend fun history(script: ByteArray): List<HistoryEntry> {
+            historyRequests += script.toHex()
+            return histories[script.toHex()] ?: emptyList()
+        }
+        override suspend fun unspent(script: ByteArray): List<Utxo> {
+            unspentRequests += script.toHex()
+            return utxos[script.toHex()] ?: emptyList()
+        }
         override suspend fun transaction(txid: String): TxDetail { txRequests += txid; return txs.getValue(txid) }
         override suspend fun rawTransaction(txid: String): ByteArray = error("not used")
         override suspend fun broadcast(txHex: String) = error("not used")
@@ -83,6 +91,62 @@ class WalletScannerTest {
         val snap = WalletScanner(backend).sync(account)
         assertEquals(Balance(18_296, 0), snap.balance)
         assertEquals(listOf(11, 10), snap.history.map { it.height }) // confirmed wherever any address saw it mined
+    }
+
+    /** receive/0 gets 50,000 in "fund"; "move" spends it to receive/1 (30,000) and change/0 (19,000), the rest being the fee. */
+    private fun fundAndMove(backend: FakeBackend, account: HDKey, withPrevouts: Boolean, extraOutput: TxOut? = null, extraInput: TxIn? = null) {
+        val type = ScriptType.P2WPKH
+        val receive0 = script(account, 0, 0, type)
+        val receive1 = script(account, 0, 1, type)
+        val change0 = script(account, 1, 0, type)
+        backend.txs["fund"] = TxDetail("fund", listOf(TxIn(null, null, null)), listOf(TxOut(receive0, 50_000)), 10, 1_000, 2)
+        backend.txs["move"] = TxDetail("move", listOfNotNull(TxIn("fund", 0, if(withPrevouts) TxOut(receive0, 50_000) else null), extraInput),
+            listOfNotNull(TxOut(receive1, 30_000), TxOut(change0, 19_000), extraOutput), 11, 2_000, 1)
+        backend.histories[receive0] = listOf(HistoryEntry("fund", 10), HistoryEntry("move", 11))
+        backend.histories[receive1] = listOf(HistoryEntry("move", 11))
+        backend.histories[change0] = listOf(HistoryEntry("move", 11))
+    }
+
+    /** A payment to the wallet's own address is a transfer: the list can say what moved, and the delta is the fee alone. */
+    @Test fun aPaymentToTheWalletsOwnAddressIsATransfer(): Unit = runBlocking {
+        val account = master.derivePath("m/84'/2'/0'")
+        for(withPrevouts in listOf(false, true)) {
+            val backend = FakeBackend()
+            fundAndMove(backend, account, withPrevouts)
+            val move = WalletScanner(backend).sync(account).history.first { it.txid == "move" }
+            assertEquals(-1_000L, move.delta)
+            assertEquals(30_000L, move.movedToSelf, "the amount paid to the receive address, not the change")
+        }
+    }
+
+    @Test fun onlyATransactionThatIsAllTheWalletsOwnIsATransfer(): Unit = runBlocking {
+        val account = master.derivePath("m/84'/2'/0'")
+        val elsewhere = "0014" + "ee".repeat(20)
+        //an ordinary receive and an ordinary payment
+        val plain = FakeBackend()
+        fundAndSpend(plain, account, ScriptType.P2WPKH, withPrevouts = true)
+        assertEquals(listOf<Long?>(null, null), WalletScanner(plain).sync(account).history.map { it.movedToSelf })
+        //an output to someone else
+        val paysOut = FakeBackend()
+        fundAndMove(paysOut, account, withPrevouts = true, extraOutput = TxOut(elsewhere, 500))
+        assertEquals(null, WalletScanner(paysOut).sync(account).history.first { it.txid == "move" }.movedToSelf)
+        //an input that is someone else's coin
+        val sharedInput = FakeBackend()
+        fundAndMove(sharedInput, account, withPrevouts = true, extraInput = TxIn("other", 0, TxOut(elsewhere, 700)))
+        assertEquals(null, WalletScanner(sharedInput).sync(account).history.first { it.txid == "move" }.movedToSelf)
+    }
+
+    /** Coins swept to the wallet's own change address: nothing went to a receive address, so the whole of it moved. */
+    @Test fun aTransferPaidOnlyToChangeAddressesMovedAllOfIt(): Unit = runBlocking {
+        val account = master.derivePath("m/84'/2'/0'")
+        val backend = FakeBackend()
+        val receive0 = script(account, 0, 0, ScriptType.P2WPKH)
+        val change0 = script(account, 1, 0, ScriptType.P2WPKH)
+        backend.txs["fund"] = TxDetail("fund", listOf(TxIn(null, null, null)), listOf(TxOut(receive0, 50_000)), 10, 1_000, 2)
+        backend.txs["sweep"] = TxDetail("sweep", listOf(TxIn("fund", 0, TxOut(receive0, 50_000))), listOf(TxOut(change0, 49_500)), 11, 2_000, 1)
+        backend.histories[receive0] = listOf(HistoryEntry("fund", 10), HistoryEntry("sweep", 11))
+        backend.histories[change0] = listOf(HistoryEntry("sweep", 11))
+        assertEquals(49_500L, WalletScanner(backend).sync(account).history.first { it.txid == "sweep" }.movedToSelf)
     }
 
     /** An address whose history the server cut short: its transactions are not all known, so the server's balances stand. */
@@ -233,5 +297,37 @@ class WalletScannerTest {
         used(backend, account, 0, 10, 1_000)
         used(backend, account, 0, 25, 7_000)
         assertEquals(Balance(8_000, 0), WalletScanner(backend).balance(account))
+    }
+
+    /** The sync says which addresses it found used, so Send can ask for coins on those alone (see the next test). */
+    @Test fun syncRecordsTheUsedAddresses(): Unit = runBlocking {
+        val account = master.derivePath("m/84'/2'/0'")
+        val backend = FakeBackend()
+        fundAndMove(backend, account, withPrevouts = true)
+        assertEquals(UsedAddresses(receive = listOf(0, 1), change = listOf(0)), WalletScanner(backend).sync(account).used)
+    }
+
+    /**
+     * Send after a fresh sync: only the used addresses and the receive addresses handed out are asked for coins, and no
+     * address history is walked again (on peppool.space, 15 requests a minute, the full walk took minutes).
+     */
+    @Test fun utxosAtTheUsedAddressesAskNothingElse(): Unit = runBlocking {
+        val account = master.derivePath("m/84'/2'/0'")
+        val backend = FakeBackend()
+        val type = ScriptType.P2WPKH
+        backend.utxos[script(account, 0, 2, type)] = listOf(Utxo("a", 0, 50, 30_000))
+        backend.utxos[script(account, 0, 3, type)] = listOf(Utxo("b", 1, 60, 7_000))  // handed out, paid since the sync
+        backend.utxos[script(account, 1, 4, type)] = listOf(Utxo("c", 0, 90, 12_000)) // young: checked for a coinbase
+        backend.txs["c"] = TxDetail("c", listOf(TxIn(null, null, null)), listOf(TxOut(script(account, 1, 4, type), 12_000)), 0, 1_000, 11)
+        val scan = WalletScanner(backend, type).utxosAt(account, UsedAddresses(receive = listOf(0, 2), change = listOf(1, 4)),
+            checkCoinbaseAbove = 80, watchReceiveTo = 4)
+        assertEquals(emptyList(), backend.historyRequests, "no history walk")
+        assertEquals(listOf(script(account, 0, 0, type), script(account, 0, 1, type), script(account, 0, 2, type), script(account, 0, 3, type),
+            script(account, 1, 1, type), script(account, 1, 4, type)), backend.unspentRequests)
+        assertEquals(listOf("a" to 0, "b" to 0, "c" to 1), scan.utxos.map { it.utxo.txHash to it.chain })
+        assertEquals(listOf(2, 3, 4), scan.utxos.map { it.index })
+        assertEquals(listOf(false, false, true), scan.utxos.map { it.coinbase })
+        assertEquals(5, scan.nextChangeIndex, "after the highest used change address")
+        assertEquals(listOf("c"), backend.txRequests, "only the young coin is looked up")
     }
 }

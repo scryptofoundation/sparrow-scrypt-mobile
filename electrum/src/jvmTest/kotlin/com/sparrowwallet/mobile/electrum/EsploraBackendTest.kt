@@ -197,6 +197,24 @@ class EsploraBackendTest {
         assertEquals(2, tries)
     }
 
+    /** A wait for a rate limit is told to whoever listens ([RateLimitNotice]), so Send can say the server is busy. */
+    @Test fun aRateLimitWaitIsToldToTheListener(): Unit = runBlocking {
+        var tries = 0
+        routes = { _, path, _ ->
+            when(path) {
+                "/blocks/tip/height" -> 200 to "5"
+                "$address/txs" -> if(tries++ == 0) 429 to "Too Many Requests" else 200 to "[]"
+                else -> 404 to "not found"
+            }
+        }
+        val b = EsploraBackend(base, params).also { it.connect() }
+        val waits = ArrayList<Long>()
+        withContext(RateLimitNotice { waits += it }) {
+            assertEquals(emptyList(), b.history(script))
+        }
+        assertEquals(listOf(1L), waits, "the server's Retry-After, in seconds")
+    }
+
     /**
      * Review I3: in the inscription check's context a 429 fails at once, as a [RateLimitedException]: no wait, no
      * retry, no /raw fallback. The wallet's own calls outside it still wait (see the test above).

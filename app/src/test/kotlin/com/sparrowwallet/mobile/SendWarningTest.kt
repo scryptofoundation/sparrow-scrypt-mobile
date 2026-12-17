@@ -8,6 +8,7 @@ import com.sparrowwallet.mobile.crypto.HDKey
 import com.sparrowwallet.mobile.crypto.Network
 import com.sparrowwallet.mobile.crypto.ScriptType
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -36,6 +37,16 @@ class SendWarningTest {
         val pepTest = ChainParams.of(Coin.PEPECOIN, Network.TESTNET)
         val address = Addresses.forKey(master.derivePath("m/44'/1'/0'/0/0").pubKey, ScriptType.P2PKH, pepTest)
         val warning = sendWarning(Coin.PEPECOIN, Network.TESTNET, address)!!
-        assertTrue(warning.startsWith("This address is also valid on Dogecoin, Luckycoin and Dingocoin."), warning)
+        assertTrue(warning.startsWith("Dogecoin, Luckycoin and Dingocoin addresses look the same as Pepecoin ones"), warning)
+    }
+
+    /** It is shown for every such address, so it says why, what is being sent, and what to check. */
+    @Test
+    fun theWarningSaysWhatIsSentAndWhatToCheck() {
+        assertEquals("Bellscoin and Dingocoin addresses look the same as Dogecoin ones, so this phone cannot tell which coin " +
+            "an address is for. You are sending Dogecoin. Make sure you were given a Dogecoin address: " +
+            "coins sent to another coin's address may be lost.",
+            sendWarning(Coin.DOGECOIN, Network.MAINNET, dogeReceive0))
+        assertEquals("This is a Dogecoin address", sendWarningTick(Coin.DOGECOIN))
     }
 }
