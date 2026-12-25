@@ -2295,6 +2295,91 @@ class InscriptionCheckerTest {
         assertEquals(emptyMap(), InscriptionStore(dir, cipher).loadOrNull(wallet))
     }
 
+    /**
+     * A key that is gone for good: payments wait until one check has finished, a check that is cut off does not count, and
+     * after it a coin whose earlier result was lost is Unchecked, never Clean, until an indexer answers for it.
+     */
+    @Test fun oneFinishedCheckEndsTheLossOfAKeyThatIsGoneForGood(): Unit = runBlocking {
+        val dir = newDir()
+        val cipher = RenewableCipher()
+        val chain = FakeChain()
+        val a = oldCoin(chain, 100_000)
+        val op = "$a:0"
+        val utxos = listOf(Utxo(a, 0, 100, 100_000))
+        checker(dir, cipher).withIndexer(chain, utxos, FakeIndexer { asked -> asked.associateWith { runesOn(it) } })
+        assertEquals(CoinState.HELD, sendState(checker(dir, cipher).results(wallet).getValue(op)))
+        cipher.die()
+
+        val checker = checker(dir, cipher)
+        val down = FakeIndexer { throw IOException("down") }
+        fun stop() = ReviewCheck.stop(listOf(op), emptyList(), emptyList(), checker.sendSnapshot(wallet), false)
+        suspend fun state() = classifyCoins(listOf(op), checker.sendSnapshot(wallet).rows, true, true, false, { null }, { false }).state(op)
+        assertTrue(checker.sendSnapshot(wallet).unreadable)
+        assertEquals(ReviewCheck.STOP_UNREADABLE, stop())
+        assertEquals(CoinState.UNCHECKED, state(), "lost is not never checked")
+
+        chain.cancelOn = a
+        assertFailsWith<CancellationException> { checker.withIndexer(chain, utxos, down) }
+        assertEquals(ReviewCheck.STOP_UNREADABLE, stop(), "the check did not finish")
+        assertTrue(checker(dir, cipher).sendSnapshot(wallet).unreadable, "nor after a restart")
+
+        chain.cancelOn = null
+        val row = checker.withIndexer(chain, utxos, down).getValue(op)
+        assertEquals(InscriptionChecker.LOST_REASON, row.reason)
+        assertFalse(checker.sendSnapshot(wallet).unreadable)
+        assertNull(stop())
+        assertEquals(CoinState.UNCHECKED, state())
+        val restarted = checker(dir, cipher)
+        assertFalse(restarted.sendSnapshot(wallet).unreadable, "stored with the new key")
+        assertEquals(row, restarted.results(wallet).getValue(op))
+        assertEquals(1, cipher.renewals)
+
+        val again = restarted.withIndexer(chain, utxos, FakeIndexer { asked -> asked.associateWith { runesOn(it) } })
+        assertEquals(CoinState.HELD, sendState(again.getValue(op)), "the indexer marks it again")
+    }
+
+    /** An inscription the chain shows is found again by the check that ends the loss, with no indexer. */
+    @Test fun aCheckAfterTheLossFindsAnInscriptionAgain(): Unit = runBlocking {
+        val dir = newDir()
+        val cipher = RenewableCipher()
+        val chain = FakeChain()
+        val (reveal, _) = inscribedCoin(chain, 1)
+        val op = "$reveal:0"
+        val utxos = listOf(Utxo(reveal, 0, 2_500_000, 10_000))
+        assertEquals(Verdict.INSCRIBED, checker(dir, cipher).withIndexer(chain, utxos, null, null).getValue(op).verdict)
+        cipher.die()
+        val checker = checker(dir, cipher)
+        assertTrue(checker.sendSnapshot(wallet).unreadable)
+        assertEquals(Verdict.INSCRIBED, checker.withIndexer(chain, utxos, null, null).getValue(op).verdict)
+        assertEquals(ReviewCheck.STOP_FOUND, ReviewCheck.stop(listOf(op), emptyList(), emptyList(), checker.sendSnapshot(wallet), false))
+    }
+
+    /** The key serves every wallet: one wallet's check renews it, and another's earlier results then count as lost. */
+    @Test fun aRenewedKeyLeavesOtherWalletsLostNotUnchecked(): Unit = runBlocking {
+        val dir = newDir()
+        val cipher = RenewableCipher()
+        val chain = FakeChain()
+        val a = oldCoin(chain, 100_000)
+        val utxos = listOf(Utxo(a, 0, 100, 100_000))
+        val checker = checker(dir, cipher)
+        checker.withIndexer(chain, utxos, FakeIndexer { asked -> asked.associateWith { runesOn(it) } })
+        cipher.die()
+        checker.check("Second", Coin.LITECOIN, Network.MAINNET, chain, utxos)
+        assertEquals(1, cipher.renewals)
+        assertFalse(checker.sendSnapshot(wallet).unreadable, "still in memory")
+        assertTrue(checker.results(wallet).getValue("$a:0").runes)
+
+        val restarted = checker(dir, cipher)
+        assertFalse(restarted.sendSnapshot("Second").unreadable)
+        assertEquals(setOf("$a:0"), restarted.results("Second").keys)
+        val lost = restarted.sendSnapshot(wallet)
+        assertTrue(lost.unreadable)
+        assertEquals(emptyMap(), lost.rows, "checked with no rows, not never checked")
+        restarted.withIndexer(chain, utxos, FakeIndexer { throw IOException("down") })
+        assertFalse(restarted.sendSnapshot(wallet).unreadable)
+        assertEquals(1, cipher.renewals)
+    }
+
     /** Scoped check m1: the "unknown" times belong to the indexer that gave them: another indexer is asked at once. */
     @Test fun askedTimesDoNotCarryToAnotherIndexer(): Unit = runBlocking {
         val dir = newDir()

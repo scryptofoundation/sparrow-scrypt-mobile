@@ -65,6 +65,7 @@ import com.sparrowwallet.mobile.electrum.WalletSnapshot
 import com.sparrowwallet.mobile.storage.SparrowLink
 import com.sparrowwallet.mobile.storage.VaultData
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -157,6 +158,9 @@ internal fun sendWallets(home: Screen.Home): Pair<VaultData?, VaultData?> =
     (if(home.data.scriptType == "MWEB") home.data
      else home.linkedData?.takeIf { it.scriptType == "MWEB" })
 
+/** All open wallets of [home]'s family: for the user they are one wallet, whichever of them pays. */
+internal fun familyWallets(home: Screen.Home): List<VaultData> = home.family.layers.mapNotNull { home.family.member(it)?.data }
+
 /** The wallet Sign PSBT signs with: the public side of an MWEB pair, else the shown wallet. */
 internal fun signingWallet(home: Screen.Home): VaultData =
     if(home.data.scriptType != "MWEB") home.data
@@ -175,6 +179,10 @@ internal fun labelSyncWallets(home: Screen.Home): List<Triple<String, VaultData,
 /** Home after a label sync: only the wallets it sent ([labelSyncWallets]) take the vaults that came back. */
 internal fun afterLabelSync(home: Screen.Home, updated: Map<String, VaultData>): Screen.Home =
     home.withData(updated.filterKeys { it == home.name || it == home.linkedName })
+
+/** The label sync screen once its result is there: whichever way it is left, Home has the vaults that came back. */
+internal fun labelsSynced(screen: Screen.LabelSync, updated: Map<String, VaultData>): Screen.LabelSync =
+    screen.copy(home = afterLabelSync(screen.home, updated))
 
 /** Where the system Back gesture goes: a wallet's screens return to its Home, the rest to the list. */
 internal fun backTarget(screen: Screen): Screen? = when(screen) {
@@ -437,10 +445,8 @@ private fun App(repo: WalletRepository) {
             )
             is Screen.LabelSync -> LabelSyncScreen(
                 repo, s.home, s.pairing,
-                onDone = { updated ->
-                    // label sync sends the shown wallet and its MWEB counterpart, so only they come back
-                    screen = afterLabelSync(s.home, updated)
-                },
+                // at once, not with Done: Back returns to the same Home
+                onSynced = { updated -> screen = labelsSynced(s, updated) },
                 onBack = { screen = s.home }
             )
         }
@@ -1768,6 +1774,19 @@ private fun MwebHomeScreen(
     }
 }
 
+/** The earlier payments that may have gone out, and the box to tick before another one goes on (see [EarlierSends]). */
+@Composable
+private fun EarlierSendsBox(others: SendMarks, coin: Coin, ticked: Boolean, enabled: Boolean, onTick: (Boolean) -> Unit) {
+    for(line in EarlierSends.lines(others, coin)) {
+        Text(line, style = MaterialTheme.typography.bodyMedium, color = LtcPalette.amber)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled) { onTick(!ticked) }) {
+        Checkbox(checked = ticked, onCheckedChange = onTick, enabled = enabled)
+        Text(EarlierSends.BOX, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 /**
  * External signing: shows the unsigned PSBT (QR / copy / share) for a desktop or
  * hardware signer, then takes the signed PSBT back (scan / paste), finalizes it,
@@ -1792,6 +1811,13 @@ private fun PsbtSignScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var sentTxid by remember { mutableStateOf<String?>(null) }
     var copied by remember { mutableStateOf(false) }
+    val payer = remember(home) { sendWallets(home).first ?: home.data }
+    val coin = remember(payer) { repo.coin(payer) }
+    // other payments that may have gone out, also since this PSBT was made
+    var others by remember { mutableStateOf<SendMarks?>(null) }
+    var ticked by remember { mutableStateOf(false) }
+    suspend fun readOthers() = EarlierSends.others(repo.sendMarks(familyWallets(home)), unsigned.handOver)
+    LaunchedEffect(unsigned) { others = readOthers() }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { signedText = it.trim(); error = null }
     }
@@ -1874,13 +1900,27 @@ private fun PsbtSignScreen(
             ) { Text("Paste") }
         }
         error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        if(!busy) EarlierSends.stillOpen(unsigned.handOver, error)?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = LtcPalette.amber)
+        }
+        others?.let { EarlierSends.ask(it, unsigned.handOver.seen) }?.let {
+            EarlierSendsBox(it, coin, ticked, !busy) { on -> ticked = on }
+        }
         Button(
             onClick = {
                 busy = true; error = null
                 scope.launch {
                     try {
-                        sentTxid = repo.finalizeAndBroadcast(repo.coin(home.data), network, signedText, unsigned.mwebBlob)
+                        // one more may have come to the list since it was shown: then it is asked again
+                        val now = readOthers()
+                        if(now != others) {
+                            others = now
+                            ticked = false
+                        }
+                        if(!EarlierSends.mayGoOn(now, unsigned.handOver.seen, ticked)) return@launch
+                        sentTxid = repo.finalizeAndBroadcast(payer, unsigned, signedText)
                         if(sentTxid != null) {
+                            repo.forgetEnded(now.overAfterYes, familyWallets(home))
                             repo.pendingPsbts.drop(pendingPsbtKey(home))
                             repo.invalidateSnapshots(home.data, home.linkedData)
                         }
@@ -1891,7 +1931,7 @@ private fun PsbtSignScreen(
                     }
                 }
             },
-            enabled = !busy && signedText.isNotBlank(),
+            enabled = !busy && signedText.isNotBlank() && EarlierSends.mayGoOn(others, unsigned.handOver.seen, ticked),
             modifier = Modifier.fillMaxWidth()
         ) { Text(if(busy) "Broadcasting…" else "Finalize and broadcast") }
         OutlinedButton(
@@ -2025,7 +2065,7 @@ private fun LabelSyncScreen(
     repo: WalletRepository,
     home: Screen.Home,
     pairing: SparrowLink.Pairing,
-    onDone: (Map<String, VaultData>) -> Unit,
+    onSynced: (Map<String, VaultData>) -> Unit,
     onBack: () -> Unit
 ) {
     var result by remember { mutableStateOf<WalletRepository.LabelSyncOutcome?>(null) }
@@ -2033,7 +2073,9 @@ private fun LabelSyncScreen(
     LaunchedEffect(pairing) {
         try {
             val wallets = labelSyncWallets(home)
-            result = repo.linkSyncLabels(pairing, wallets)
+            val synced = repo.linkSyncLabels(pairing, wallets)
+            onSynced(synced.updated)
+            result = synced
         } catch(t: Throwable) {
             error = t.message ?: "Label sync failed"
         }
@@ -2051,7 +2093,7 @@ private fun LabelSyncScreen(
             }
             else -> {
                 Text(result!!.summary, style = MaterialTheme.typography.bodyMedium)
-                Button(onClick = { onDone(result!!.updated) }, modifier = Modifier.fillMaxWidth()) { Text("Done") }
+                Button(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text("Done") }
             }
         }
     }
@@ -2253,7 +2295,7 @@ private fun ReviewCard(rows: List<Pair<String, String>>) {
     }
 }
 
-private fun shortAddress(address: String): String =
+internal fun shortAddress(address: String): String =
     if(address.length <= 22) address else address.take(12) + "…" + address.takeLast(8)
 
 /**
@@ -2320,6 +2362,15 @@ private fun SendScreen(
     var reviewCoins by remember { mutableStateOf<List<ReviewCoin>>(emptyList()) }
     var reviewChecked by remember { mutableStateOf(false) }
     var reviewAgain by remember { mutableStateOf(0) }
+    // what the check that ended said of a preview that stays because it may have gone out, and which preview that is
+    var reviewKept by remember { mutableStateOf<Pair<Any, String>?>(null) }
+    // the wallet's payments that may have gone out, but for the one in the preview; null while they are not read
+    var others by remember { mutableStateOf<SendMarks?>(null) }
+    // the user's yes to a payment beside them: asked again for every payment that is built
+    var ticked by remember { mutableStateOf(false) }
+    var ended by remember { mutableStateOf<List<String>>(emptyList()) }
+    // its PSBT was handed on: this review is over
+    var movedOn by remember { mutableStateOf(false) }
     val reviewProgress = remember(publicData) { publicData?.let { repo.inscriptionProgress(it) } }?.collectAsState()
     LaunchedEffect(Unit) {
         if(NetworkPolicy.blocked) return@LaunchedEffect
@@ -2437,8 +2488,9 @@ private fun SendScreen(
         null -> false
     }
 
-    fun buildPreview() {
-        busy = true; error = null
+    // [said]: an error to leave on the screen, when it is not the user who builds
+    fun buildPreview(said: String? = null) {
+        busy = true; error = said
         scope.launch {
             try {
                 preview = if(fundingPrivate == true) {
@@ -2457,16 +2509,47 @@ private fun SendScreen(
         }
     }
 
+    fun handOverOf(p: Any?): HandOver = when(p) {
+        is WalletRepository.SendPreview -> p.handOver
+        is WalletRepository.MwebSendPreview -> p.handOver
+        else -> HandOver()
+    }
+    suspend fun readOthers(p: Any?) = EarlierSends.others(repo.sendMarks(familyWallets(home)), handOverOf(p))
+
+    // read again right before the payment goes on: one that came to the list since it was shown is asked about first
+    suspend fun mayGoOn(p: Any?): Boolean {
+        val now = readOthers(p)
+        if(now != others) {
+            others = now
+            ticked = false
+        }
+        return EarlierSends.mayGoOn(now, handOverOf(p).seen, ticked)
+    }
+
+    LaunchedEffect(Unit) {
+        val marks = repo.sendMarks(familyWallets(home))
+        ended = EarlierSends.ended(marks, sendCoin)
+        repo.forgetEnded(marks.marks - marks.open.toSet(), familyWallets(home))
+    }
+    LaunchedEffect(preview) {
+        ticked = false
+        others = null
+        if(preview != null) others = readOthers(preview)
+    }
+
     fun confirmSend() {
+        val reviewed = preview
         busy = true; error = null
         scope.launch {
             try {
-                sentTxid = when(val p = preview) {
-                    is WalletRepository.SendPreview -> repo.broadcast(sendCoin, network, p.txHex)
-                    is WalletRepository.MwebSendPreview -> repo.broadcastMweb(privateData!!, p.rawTx)
+                if(!mayGoOn(reviewed) || preview !== reviewed) return@launch
+                sentTxid = when(val p = reviewed) {
+                    is WalletRepository.SendPreview -> repo.broadcast(publicData!!, p)
+                    is WalletRepository.MwebSendPreview -> repo.broadcastMweb(privateData!!, p)
                     else -> null
                 }
                 if(sentTxid != null) {
+                    others?.let { repo.forgetEnded(it.overAfterYes, familyWallets(home)) }
                     // the wallet just changed — make the Homes refresh on return
                     repo.invalidateSnapshots(publicData, privateData)
                 }
@@ -2494,17 +2577,27 @@ private fun SendScreen(
         if(!checked) {
             return@LaunchedEffect
         }
-        // the notices above the amount (held coins, what a sweep leaves out) follow the checks as they are now. Read
+        // a send or a PSBT build still running is waited for first: only how it ended says what to do with the preview.
+        // The notices above the amount (held coins, what a sweep leaves out) follow the checks as they are now. Read
         // before the preview is touched: clearing it ends this effect at its next suspension
-        val coins = runCatching { repo.sendCoins(data, account) }.getOrNull()
+        val coins = readWhenIdle({ snapshotFlow { busy }.first { !it } }, { busy }) {
+            if(p.handOver.unclear) null else runCatching { repo.sendCoins(data, account) }.getOrNull()
+        }
         // a preview holds a signed transaction: it is dropped and built again with the checks as they are now, never
         // changed in place, so a coin the check now holds back cannot be sent from the old review. Only the preview this
-        // pass looked at, and never over a send that has begun
-        if(preview === p && !busy && sentTxid == null) {
-            coins?.let { scannedCoins = it; maturing = it.maturing }
-            reviewChecked = true
-            preview = null
-            buildPreview()
+        // pass looked at, and never one that may have gone out
+        when(ReviewCheck.afterCheck(preview === p, sentTxid != null, movedOn, p.handOver)) {
+            AfterCheck.NOTHING -> {}
+            AfterCheck.KEEP -> {
+                reviewKept = p to repo.keptReview(data, p)
+                reviewCoins = emptyList()
+            }
+            AfterCheck.REBUILD -> {
+                coins?.let { scannedCoins = it; maturing = it.maturing }
+                reviewChecked = true
+                preview = null
+                buildPreview(error)
+            }
         }
     }
 
@@ -2710,7 +2803,7 @@ private fun SendScreen(
                 Text(heldWarning(p.held), style = MaterialTheme.typography.bodySmall, color = LtcPalette.amber)
             }
             if(p.unchecked > 0) {
-                Text(ReviewCheck.note(reviewCoins, p.unchecked, reviewProgress?.value),
+                Text(reviewKept?.takeIf { it.first === p }?.second ?: ReviewCheck.note(reviewCoins, p.unchecked, reviewProgress?.value),
                     style = MaterialTheme.typography.bodySmall, color = LtcPalette.amber)
                 val deeper = reviewCoins.filter { it.step == ReviewStep.DEEPER }
                 if(deeper.isNotEmpty() && publicData != null) {
@@ -2738,6 +2831,15 @@ private fun SendScreen(
         }
 
         error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        for(line in ended) {
+            Text(line, style = MaterialTheme.typography.bodyMedium)
+        }
+        if(!busy) EarlierSends.stillOpen(handOverOf(preview), error, private = preview is WalletRepository.MwebSendPreview)?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = LtcPalette.amber)
+        }
+        others?.takeIf { preview != null }?.let { EarlierSends.ask(it) }?.let {
+            EarlierSendsBox(it, sendCoin, ticked, !busy) { on -> ticked = on }
+        }
 
         if(preview == null) {
             Button(
@@ -2756,7 +2858,7 @@ private fun SendScreen(
             ) { Text("← Edit") }
             Button(
                 onClick = { confirmSend() },
-                enabled = !busy,
+                enabled = !busy && EarlierSends.mayGoOn(others, emptySet(), ticked),
                 modifier = Modifier.fillMaxWidth()
             ) { Text(if(busy) "Broadcasting…" else "Confirm and send") }
             // external signer path: any public-funded send, peg-ins included
@@ -2764,20 +2866,23 @@ private fun SendScreen(
                 && externalSigningSupported(sendCoin, network, publicData.scriptType)) {
                 OutlinedButton(
                     onClick = {
+                        val reviewed = preview as? WalletRepository.SendPreview ?: return@OutlinedButton
                         busy = true; error = null
                         scope.launch {
                             try {
+                                if(!mayGoOn(reviewed)) return@launch
                                 val unsigned = repo.prepareSendPsbt(
                                     publicData!!, publicAccount!!, address.trim(),
-                                    amountLitoshis ?: 0L, sendMax, heldIncluded, uncheckedIncluded)
+                                    amountLitoshis ?: 0L, sendMax, heldIncluded, uncheckedIncluded, reviewed.handOver)
                                 // the PSBT selects its coins again with the checks as they are now: unless it spends
                                 // exactly the reviewed coins for the reviewed amount, review again rather than hand
                                 // the signer coins the user did not see
-                                val reviewed = preview as? WalletRepository.SendPreview
-                                if(reviewed == null || !psbtMatchesPreview(reviewed.inputs, reviewed.amount, unsigned.inputs, unsigned.amount)) {
+                                if(preview !== reviewed || !psbtMatchesPreview(reviewed.inputs, reviewed.amount, unsigned.inputs, unsigned.amount)) {
                                     preview = null
                                     error = "Coin checks changed since Preview. Preview again."
                                 } else {
+                                    movedOn = true
+                                    unsigned.handOver.seen = others?.let { EarlierSends.ids(it) }.orEmpty()
                                     onSignExternally(unsigned)
                                 }
                             } catch(t: Throwable) {
@@ -2787,7 +2892,7 @@ private fun SendScreen(
                             }
                         }
                     },
-                    enabled = !busy,
+                    enabled = !busy && EarlierSends.mayGoOn(others, emptySet(), ticked),
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Sign externally instead (PSBT)…") }
             }

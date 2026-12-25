@@ -727,10 +727,12 @@ class InscriptionChecker(
     }
 
     /** What Send reads of a wallet's results: its rows (null when never checked) and its kept marks, from one read. */
-    class SendSnapshot(val rows: Map<String, InscriptionCheck>?, val marks: Map<String, KeptMark>)
+    class SendSnapshot(val rows: Map<String, InscriptionCheck>?, val marks: Map<String, KeptMark>,
+                       /** The stored results could not be read, and no run has finished since. */
+                       val unreadable: Boolean = false)
 
     /** The wallet's rows and kept marks for Send, from one read of its stored results. Reads the file the first time. */
-    fun sendSnapshot(walletName: String): SendSnapshot = entry(walletName).let { SendSnapshot(it.checks.takeIf { _ -> it.checked }, it.marks) }
+    fun sendSnapshot(walletName: String): SendSnapshot = entry(walletName).let { SendSnapshot(it.checks.takeIf { _ -> it.checked }, it.marks, it.unavailable || it.lost) }
 
     /** The indexer marks kept for the wallet's outpoints its last listing left out (not coins). Reads the file the first time. */
     fun keptMarks(walletName: String): Map<String, KeptMark> = entry(walletName).marks

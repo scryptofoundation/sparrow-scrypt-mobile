@@ -17,6 +17,9 @@ import javax.crypto.spec.GCMParameterSpec
 interface StoreCipher {
     fun seal(plain: ByteArray): ByteArray
     fun open(blob: ByteArray): ByteArray
+
+    /** Forgets a key the phone has made invalid for good, so the next [seal] makes a new one. */
+    fun renew() {}
 }
 
 /** AES-256-GCM under a non-exportable Android Keystore key, the same scheme as [SyncStore]. */
@@ -32,6 +35,8 @@ class KeystoreCipher(private val alias: String) : StoreCipher {
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, blob.copyOfRange(0, 12)))
         return cipher.doFinal(blob.copyOfRange(12, blob.size))
     }
+
+    override fun renew() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -138,8 +143,8 @@ class InscriptionStore(
      * set aside as `<name>.bin.unreadable` and a readable file with no rows and [StoredFile.lost] set takes its place, so
      * the wallet counts as checked and every coin is Unchecked until resolved. The first set-aside copy is kept: a later
      * corrupt file is dropped rather than written over it (the marks went with the first loss). The replacement is sealed
-     * before anything is touched and put in place atomically, so the wallet always has one file or the other. A read
-     * error (IO, a Keystore that cannot be used just now) touches nothing: the result is unavailable.
+     * before any file is touched (see [seal]) and put in place atomically, so the wallet always has one file or the other.
+     * A read error (IO, a Keystore that cannot be used just now) touches nothing: the result is unavailable.
      */
     @Synchronized
     fun loadOrSetAside(walletName: String): LoadResult {
@@ -201,7 +206,7 @@ class InscriptionStore(
         } catch(e: javax.crypto.AEADBadTagException) {
             return Read.Corrupt
         } catch(e: Exception) {
-            return if(e.javaClass.name == KEY_PERMANENTLY_INVALIDATED) Read.Corrupt else Read.Error
+            return if(keyGone(e)) Read.Corrupt else Read.Error
         }
         val parsed = try {
             json.decodeFromString(InscriptionFile.serializer(), plain.decodeToString())
@@ -225,10 +230,24 @@ class InscriptionStore(
         writeSealed(fileFor(walletName), seal(file))
     }
 
+    private fun keyGone(e: Exception) = e.javaClass.name == KEY_PERMANENTLY_INVALIDATED
+
+    /**
+     * Seals [file]. A key that is gone for good is renewed and the content sealed once more; a second failure throws, as
+     * any other error does at once. The key is shared: the files of other wallets sealed with the old one then fail their
+     * authentication and are set aside as lost when they are next loaded (see [loadOrSetAside]).
+     */
     private fun seal(file: StoredFile): ByteArray {
         val content = InscriptionFile(VERSION, file.checks, file.blocks, file.marks, file.asked, file.lost, file.lastUnreachable,
             file.lastRunAt, file.lostCoins, file.askedFor, file.lastPartial, file.spentClean)
-        return cipher.seal(json.encodeToString(InscriptionFile.serializer(), content).encodeToByteArray())
+        val plain = json.encodeToString(InscriptionFile.serializer(), content).encodeToByteArray()
+        return try {
+            cipher.seal(plain)
+        } catch(e: Exception) {
+            if(!keyGone(e)) throw e
+            cipher.renew()
+            cipher.seal(plain)
+        }
     }
 
     /** Puts [sealed] in place of [target] through a temp file and an atomic move, so a reader sees the old or the new. */
@@ -283,12 +302,13 @@ class InscriptionStore(
         internal const val MOVE_TRIES = 20
         /** A sealed file holds at least its 12-byte IV and 16-byte tag. */
         private const val MIN_SEALED_BYTES = 28
-        private const val KEY_PERMANENTLY_INVALIDATED = "android.security.keystore.KeyPermanentlyInvalidatedException"
+        internal const val KEY_PERMANENTLY_INVALIDATED = "android.security.keystore.KeyPermanentlyInvalidatedException"
     }
 }
 
-/** Removes everything cached for a deleted wallet: its inscription checks and its background-sync credentials. */
-internal fun deleteWalletCaches(walletName: String, inscriptions: InscriptionStore, syncCacheFile: File) {
+/** Removes everything cached for a deleted wallet: its inscription checks, its send marks and its background-sync credentials. */
+internal fun deleteWalletCaches(walletName: String, inscriptions: InscriptionStore, sendMarks: SendMarkStore, syncCacheFile: File) {
     inscriptions.delete(walletName)
+    sendMarks.delete(walletName)
     syncCacheFile.delete()
 }

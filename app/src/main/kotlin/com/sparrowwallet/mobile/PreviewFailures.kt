@@ -36,7 +36,7 @@ enum class PreviewFailure(val sentence: String) {
 
 /**
  * The words of [failure] when they are the app's own fixed sentence, which the screens show as they always did; null
- * when they are not, or cannot be told to be. The app's own are: air-gapped mode's refusal; a plain
+ * when they are not, or cannot be told to be. The app's own are: air-gapped mode's refusal; [CoinCheckException]; a plain
  * IllegalArgumentException or IllegalStateException (what `require` and `check` throw, never a subclass: a parser's or
  * a server reader's failure is one, or another type altogether) whose words begin as one of the refusals the wallet's
  * builders and the repository are known to make, or end as the repository's for a coin without a public server.
@@ -46,7 +46,7 @@ enum class PreviewFailure(val sentence: String) {
  * through here.
  */
 internal fun ownSentence(failure: Throwable): String? {
-    if(failure is AirGappedException) {
+    if(failure is AirGappedException || failure is CoinCheckException) {
         return failure.message
     }
     if(failure.javaClass != IllegalArgumentException::class.java && failure.javaClass != IllegalStateException::class.java) {

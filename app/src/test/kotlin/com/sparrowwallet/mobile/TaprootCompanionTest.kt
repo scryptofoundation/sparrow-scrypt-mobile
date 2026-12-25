@@ -54,6 +54,7 @@ internal class TestCipher : StoreCipher {
  */
 internal class DirFiles(val dir: File = java.nio.file.Files.createTempDirectory("wallets").toFile()) : CompanionFiles {
     val inscriptions = InscriptionStore(File(dir, "inscriptions"), TestCipher())
+    val sendMarks = SendMarkStore(File(dir, "sendmarks"), TestCipher())
     val forgotten = mutableListOf<String>()
     val opened = mutableListOf<String>()
     private var failAt: Int? = null
@@ -98,7 +99,7 @@ internal class DirFiles(val dir: File = java.nio.file.Files.createTempDirectory(
 
     override fun deleteOne(name: String) {
         forgotten += name
-        deleteWalletCaches(name, inscriptions, SyncStore.cacheFile(dir, name))
+        deleteWalletCaches(name, inscriptions, sendMarks, SyncStore.cacheFile(dir, name))
         deleteWalletFiles(dir, name)
     }
 

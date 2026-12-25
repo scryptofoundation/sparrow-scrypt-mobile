@@ -160,6 +160,14 @@ class MwebdService private constructor(
         )
     }
 
+    /** Those of [outputIds] that are not in the daemon's own set of unspent outputs. */
+    suspend fun notUnspent(outputIds: List<String>): Set<String> = withContext(Dispatchers.IO) {
+        // an empty output id makes the Go side panic (see Watcher)
+        val ids = outputIds.filter { it.isNotEmpty() }
+        if(ids.isEmpty()) emptySet() else stub.withDeadlineAfter(20, TimeUnit.SECONDS)
+            .spent(SpentRequest.newBuilder().addAllOutputId(ids).build()).outputIdList.toSet()
+    }
+
     /** An MWEB coin to spend: its output id plus the stealth-address index that received it. */
     data class SpendCoin(val outputIdHex: String, val addressIndex: Int, val value: Long)
 

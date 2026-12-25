@@ -19,6 +19,16 @@ internal enum class ReviewStep {
     NONE
 }
 
+/** What the review does with its preview when a check ended and nothing else is running (see [ReviewCheck.afterCheck]). */
+internal enum class AfterCheck {
+    /** It is not this review's any more: sent, handed on as a PSBT, edited or built anew. */
+    NOTHING,
+    /** It may have gone out: it stays as it is, with [ReviewCheck.kept] beside it. */
+    KEEP,
+    /** It is built again with the checks as they are now. */
+    REBUILD
+}
+
 /** One such coin: what the review does about it, and why it is unchecked, in the app's own words. */
 internal data class ReviewCoin(val outpoint: String, val step: ReviewStep, val reason: String)
 
@@ -31,6 +41,69 @@ internal data class ReviewCoin(val outpoint: String, val step: ReviewStep, val r
 internal object ReviewCheck {
     const val ALL_CHECKED = "Coin check finished: this payment uses only checked coins."
     const val CHECK_DEEPER_NOW = "Check deeper now"
+
+    /**
+     * What becomes of the preview the pass looked at, once a check has ended and no send or build is running. [same]: it
+     * still shows; [sent]; [movedOn]: its PSBT was handed on. One that may have gone out ([handOver]) is never built
+     * again: the new one could spend other coins and pay a second time.
+     */
+    fun afterCheck(same: Boolean, sent: Boolean, movedOn: Boolean, handOver: HandOver): AfterCheck = when {
+        !same || sent || movedOn -> AfterCheck.NOTHING
+        handOver.unclear -> AfterCheck.KEEP
+        else -> AfterCheck.REBUILD
+    }
+
+    /**
+     * The review's line in the place of [note] for a preview that stays ([AfterCheck.KEEP]): what is known of its coins by
+     * the stored [rows] and the outpoints an indexer [marked]. From memory, as the server may list the coins as spent by
+     * now. A coin that was checked when the payment was built may have been cleared of "may carry runes" by an indexer, so
+     * for it only a find counts. A coin the user included as held is no news.
+     */
+    fun kept(preview: WalletRepository.SendPreview, rows: Collection<InscriptionCheck>, marked: Set<String>): String {
+        val checks = rows.associateBy { it.outpoint }
+        if(found(preview.inputs, preview.uncheckedInputs, preview.heldInputs, checks, marked)) {
+            return "The coin check has finished: a coin of this payment holds or may hold an inscription or runes. $MAY_BE_OUT " +
+                "Do not confirm it again."
+        }
+        val open = preview.uncheckedInputs.count { coinState(checks[it], null, localMayCarry = false, hasAnyResults = true) != CoinState.CLEAN }
+        return if(open == 0) "The coin check has finished and found nothing on the coins it checked. $MAY_BE_OUT"
+            else "The coin check has finished. ${uncheckedWarning(open)} $MAY_BE_OUT"
+    }
+
+    /** Whether a coin of a payment is known by now to hold something, by the rules of [kept]. */
+    private fun found(inputs: List<String>, unchecked: List<String>, held: List<String>, checks: Map<String, InscriptionCheck>, marked: Set<String>): Boolean =
+        (inputs.toSet() + unchecked - held.toSet()).any { op ->
+            val row = checks[op]
+            op in marked || (row != null && (row.verdict == Verdict.INSCRIBED || row.runes ||
+                (op in unchecked && row.reason == CheckPolicy.MAY_CARRY_RUNES)))
+        }
+
+    const val STOP_FOUND = "Not sent: a coin in this payment holds or may hold an inscription or runes. Go back and preview the payment again."
+    const val STOP_FOUND_UNCLEAR = "Not sent again: a coin in this payment holds an inscription. The first try may already have gone out. " +
+        "Check the wallet's transactions before you pay again."
+    const val STOP_UNREADABLE = "Not sent: the stored coin checks could not be read. Check the wallet's coins again, then preview the payment again."
+
+    /**
+     * The last look right before a payment goes to a server: why it stops, or null. [snapshot] holds the stored results as
+     * they are now, null when they could not be read; [unclear]: the payment may have gone out before.
+     */
+    fun stop(inputs: List<String>, unchecked: List<String>, held: List<String>, snapshot: InscriptionChecker.SendSnapshot?, unclear: Boolean): String? = when {
+        snapshot == null || snapshot.unreadable -> STOP_UNREADABLE
+        !found(inputs, unchecked, held, snapshot.rows.orEmpty(), snapshot.marks.keys) -> null
+        unclear -> STOP_FOUND_UNCLEAR
+        else -> STOP_FOUND
+    }
+
+    /**
+     * [stop]'s answer for a PSBT: another device may have it, and may send it without this app hearing of it. So nothing says
+     * that it was not sent, or to put the payment together again.
+     */
+    fun psbtStop(stop: String): String = "Do not sign or send this PSBT: " + when(stop) {
+        STOP_FOUND, STOP_FOUND_UNCLEAR -> "a coin in this payment holds or may hold an inscription or runes."
+        else -> "the stored coin checks could not be read. Check the wallet's coins again."
+    } + " A device that has this PSBT may already have sent it. Check the wallet's transactions before you pay again."
+
+    private const val MAY_BE_OUT = "The payment may already have gone out, so check the wallet's transactions first."
 
     /** What to do about a coin with the stored [row] (null: none). [tried]: it has had its attempt this visit. */
     fun step(row: InscriptionCheck?, busy: Boolean, tried: Boolean, coin: Coin, deeperAllowed: Boolean): ReviewStep = when {
@@ -117,4 +190,16 @@ internal suspend fun reviewPass(outpoints: List<String>, tried: MutableSet<Strin
     startRun()
     awaitIdle()
     return true
+}
+
+/**
+ * What [read] gives once nothing is running ([awaitIdle]). What begins during the read ([busy]) is waited for too, and
+ * then it is read again, so the caller decides on the state after both. Cancelling it ends the wait.
+ */
+internal suspend fun <T> readWhenIdle(awaitIdle: suspend () -> Unit, busy: () -> Boolean, read: suspend () -> T?): T? {
+    while(true) {
+        awaitIdle()
+        val got = read()
+        if(!busy()) return got
+    }
 }

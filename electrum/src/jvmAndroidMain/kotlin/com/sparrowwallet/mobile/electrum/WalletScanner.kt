@@ -121,7 +121,8 @@ class WalletScanner(private val backend: ChainBackend, private val scriptType: S
      * [onProgress] gets the running count of addresses checked; rate-limited servers make
      * a first sync take minutes.
      */
-    suspend fun sync(accountKey: Bip32Pub, watchReceiveTo: Int = 0, onProgress: (checked: Int) -> Unit = {}): WalletSnapshot {
+    suspend fun sync(accountKey: Bip32Pub, watchReceiveTo: Int = 0, spendsOf: Set<String> = emptySet(),
+                     onProgress: (checked: Int) -> Unit = {}): WalletSnapshot {
         val ourScripts = HashSet<String>()
         //the receive chain's scripts, to tell what a transfer within the wallet moved from the change it left
         val receiveScripts = HashSet<String>()
@@ -151,12 +152,18 @@ class WalletScanner(private val backend: ChainBackend, private val scriptType: S
             }
         }
 
+        val wanted = spendsOf.mapTo(HashSet()) { it.lowercase() }
+        val spends = ArrayList<WalletSpend>()
         val txCache = HashMap<String, TxDetail>()
         suspend fun fetchTx(txid: String): TxDetail =
             txCache[txid] ?: backend.transaction(txid).also { txCache[txid] = it }
 
         val summaries = heights.map { (txid, height) ->
             val tx = fetchTx(txid)
+            val found = tx.inputs.map { "${it.prevTxid}:${it.prevVout}".lowercase() }.filter { it in wanted }
+            if(found.isNotEmpty()) {
+                spends.add(WalletSpend(txid, height, found, tx.outputs, tx.confirmations))
+            }
             var delta = 0L
             //a transfer within the wallet: every input one of its coins, every output one of its addresses
             var allOurs = tx.inputs.isNotEmpty() && tx.outputs.isNotEmpty()
@@ -194,7 +201,7 @@ class WalletScanner(private val backend: ChainBackend, private val scriptType: S
         }.sortedWith(compareByDescending<TxSummary> { it.height <= 0 }.thenByDescending { it.height })
 
         return WalletSnapshot(snapshotBalance(summaries, usedScripts), summaries, nextReceive,
-            UsedAddresses(usedIndexes[0], usedIndexes[1]))
+            UsedAddresses(usedIndexes[0], usedIndexes[1]), spends)
     }
 
     /**

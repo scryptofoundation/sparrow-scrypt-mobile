@@ -75,6 +75,28 @@ class PsbtSignerScriptTypesTest {
         assertNotNull(PsbtSigner.review(parsed, master, w.params, w.accountPath, w.type).refusal)
     }
 
+    /** A Legacy coin given with another amount than its previous transaction has, or with another transaction, is refused. */
+    @Test
+    fun legacyInputWithADifferingAmountIsRefused() {
+        val w = wallet(Coin.DOGECOIN, ScriptType.P2PKH)
+        val coin = inputs(w)[0]
+        val script = Scripts.outputScript(coin.key.pubKey, w.type)
+        val one = psbt(w, listOf(coin), amount = 1_000_000_000)
+        val stated = PsbtFixtures.edit(one) { maps ->
+            maps[1].add(byteArrayOf(0x01) to ByteWriter().u64le(coin.value / 2).varBytes(script).toByteArray())
+        }
+        val replaced = PsbtFixtures.edit(one) { maps ->
+            maps[1].removeAll { it.first[0].toInt() == 0x00 }
+            maps[1].add(byteArrayOf(0x00) to prevTx(script, coin.value / 2, "aa").serialize())
+        }
+        for(differing in listOf(stated, replaced)) {
+            val e = assertFailsWith<IllegalArgumentException> {
+                PsbtSigner.sign(Psbt.parse(differing), master, w.params, w.accountPath, w.type, chainTip = null)
+            }
+            assertEquals("Input 1: non-witness UTXO does not match the input", e.message)
+        }
+    }
+
     @Test
     fun reviewUsesTheWalletsCoin() {
         val w = wallet(Coin.DOGECOIN, ScriptType.P2PKH)

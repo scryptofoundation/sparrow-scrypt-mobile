@@ -21,6 +21,12 @@ import kotlin.test.assertTrue
 
 /** What the ordinary Send says when a broadcast fails: one of its own sentences, chosen by the kind of failure. */
 class BroadcastFailureTest {
+    /** Notes payments in memory only; [had]: this one was noted before. */
+    private class Notes(var had: Boolean = false) : SendRecord {
+        override suspend fun begin() = had.also { had = true }
+        override suspend fun end() { had = false }
+    }
+
     /** Text only a server could have written; none of it may reach a screen. */
     private val serverText = "sendrawtransaction RPC error: {\"code\":-26,\"message\":\"<b>call 555-0100</b> https://evil.example/claim\"}"
 
@@ -102,6 +108,7 @@ class BroadcastFailureTest {
             "txn-mempool-conflict" to BroadcastFailure.COINS_SPENT,
             "Transaction already in block chain" to BroadcastFailure.ALREADY_KNOWN,
             "txn-already-in-mempool" to BroadcastFailure.ALREADY_KNOWN,
+            "txn-same-nonwitness-data-in-mempool" to BroadcastFailure.ALREADY_KNOWN,
             "mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)" to BroadcastFailure.REFUSED,
             "something no list knows" to BroadcastFailure.REFUSED
         )
@@ -151,7 +158,7 @@ class BroadcastFailureTest {
     fun onlyAFailureBeforeTheHandOverSaysNothingWasSent() {
         for(failure in BroadcastFailure.entries) {
             val saysNothingSent = failure.sentence.contains("Nothing was sent")
-            assertEquals(failure == BroadcastFailure.NOT_CONNECTED, saysNothingSent, failure.name)
+            assertEquals(failure in setOf(BroadcastFailure.NOT_CONNECTED, BroadcastFailure.NOT_NOTED), saysNothingSent, failure.name)
         }
     }
 
@@ -192,7 +199,7 @@ class BroadcastFailureTest {
     @Test
     fun theSendsBroadcastGivesAFixedSentenceForBothBackendsAndForTheConnect() {
         fun through(server: Server) = assertFailsWith<BroadcastFailedException> {
-            runBlocking { broadcastWithFixedFailure({ block -> block(server) }, "0200") }
+            runBlocking { broadcastWithFixedFailure({ block -> block(server) }, HandOver(), Notes(), "0200", "id") }
         }
         val esplora = Server(BroadcastRefusedException(400, serverText))
         assertEquals(BroadcastFailure.REFUSED.sentence, through(esplora).message)
@@ -200,16 +207,100 @@ class BroadcastFailureTest {
         assertEquals(BroadcastFailure.FEE_TOO_LOW.sentence,
             through(Server(electrum("the transaction was rejected by network rules.\n\nmin relay fee not met, 100 < 226000"))).message)
         val connect = assertFailsWith<BroadcastFailedException> {
-            runBlocking { broadcastWithFixedFailure({ throw IOException("https://evil.example answered HTTP 500: <b>call 555-0100</b>") }, "0200") }
+            runBlocking { broadcastWithFixedFailure({ throw IOException("https://evil.example answered HTTP 500: <b>call 555-0100</b>") }, HandOver(), Notes(), "0200", "id") }
         }
         assertEquals(BroadcastFailure.NOT_CONNECTED.sentence, connect.message)
         assertNull(connect.cause)
-        assertEquals("id", runBlocking { broadcastWithFixedFailure({ block -> block(Server()) }, "0200") })
+        assertEquals("id", runBlocking { broadcastWithFixedFailure({ block -> block(Server()) }, HandOver(), Notes(), "0200", "id") })
+    }
+
+    /** A proxy's page or another transaction's id is no acceptance; letter case and spaces around the id do not matter. */
+    @Test
+    fun onlyTheTransactionsOwnIdIsAnAcceptance() {
+        val id = "ab".repeat(32)
+        fun through(answer: String, handOver: HandOver) = runBlocking {
+            broadcastWithFixedFailure({ block -> block(Server(answer = answer)) }, handOver, Notes(), "0200", id)
+        }
+        for(answer in listOf(id, " ${id.uppercase()}\n")) assertEquals(id, through(answer, HandOver()))
+        for(answer in listOf("", "hello", "<html>$id</html>", "cd".repeat(32))) {
+            val handOver = HandOver()
+            val e = assertFailsWith<BroadcastFailedException>(answer) { through(answer, handOver) }
+            assertEquals(BroadcastFailure.OTHER_ANSWER, e.failure)
+            assertTrue(handOver.unclear)
+        }
+    }
+
+    /** The wallet does not list the private payments it sent, so nobody is sent to that list to look for one. */
+    @Test
+    fun aPrivatePaymentsWordsNeverNameTheList() {
+        for(failure in BroadcastFailure.entries) {
+            val unclear = "Check the wallet's transactions" in failure.sentence
+            assertFalse("wallet's transactions" in failure.privateSentence, failure.name)
+            assertEquals(unclear, "Ask the receiver" in failure.privateSentence, failure.name)
+        }
+        val e = assertFailsWith<BroadcastFailedException> { runBlocking { broadcastPrivate(HandOver(), Notes(), {}) { throw IOException("gone") } } }
+        assertEquals(BroadcastFailure.NO_ANSWER.privateSentence, e.message)
+    }
+
+    @Test
+    fun whatTheLastLookStopsIsNeitherNotedNorSent() {
+        val server = Server()
+        val notes = Notes()
+        val handOver = HandOver()
+        val e = assertFailsWith<BroadcastFailedException> {
+            runBlocking { broadcastWithFixedFailure({ block -> block(server) }, handOver, notes, "0200", "id") { throw BroadcastFailedException(null, "stopped") } }
+        }
+        assertEquals("stopped", e.message)
+        assertEquals(emptyList(), server.sent.toList())
+        assertEquals(false, notes.had || handOver.unclear)
     }
 
     @Test
     fun cancellationAndASuccessPassThrough() {
         assertFailsWith<CancellationException> { runBlocking { fixedBroadcastFailure<String> { throw CancellationException("left") } } }
         assertEquals("id", runBlocking { fixedBroadcastFailure { reached -> reached(); "id" } })
+    }
+
+    /** A broadcast of [handOver]'s send to [server], however it ends. */
+    private fun send(handOver: HandOver, server: Server) = runBlocking {
+        try { broadcastWithFixedFailure({ block -> block(server) }, handOver, Notes(), "0200", "id") } catch(e: Exception) { null }
+    }
+
+    private fun rejected(why: String) = electrum("the transaction was rejected by network rules.\n\n$why")
+
+    /** What leaves it open whether the server took the transaction is remembered; a clear refusal is not. */
+    @Test
+    fun onlyAClearRefusalLeavesNoDoubt() {
+        val unclear = listOf(IOException("timeout"), com.sparrowwallet.mobile.electrum.RateLimitedException("busy"), BroadcastRefusedException(503, ""), BroadcastRefusedException(429, ""),
+            BroadcastRefusedException(200, ""), electrum("internal error"), rejected("transaction already in block chain"), rejected("bad-txns-inputs-missingorspent"),
+            CancellationException("left the screen"))
+        for(failure in unclear) assertTrue(HandOver().also { send(it, Server(failure)) }.unclear, "$failure")
+        val clear = listOf(BroadcastRefusedException(404, ""), BroadcastRefusedException(400, serverText), rejected("min relay fee not met"), rejected("dust"), rejected("bad-txns"))
+        for(failure in clear) assertFalse(HandOver().also { send(it, Server(failure)) }.unclear, "$failure")
+    }
+
+    /** Marked before the call, so it holds whatever becomes of the call; and one refusal says nothing of an earlier try. */
+    @Test
+    fun theDoubtBeginsBeforeTheCallAndOutlastsALaterRefusal() {
+        val handOver = HandOver()
+        var during = false
+        val server = object : ChainBackend by Server() {
+            override suspend fun broadcast(txHex: String): String { during = handOver.unclear; throw IOException("gone") }
+        }
+        runCatching { runBlocking { broadcastWithFixedFailure({ block -> block(server) }, handOver, Notes(), "0200", "id") } }
+        assertTrue(during)
+        send(handOver, Server(rejected("min relay fee not met")))
+        assertTrue(handOver.unclear)
+    }
+
+    /** A failed connect comes before the hand-over: nothing is added to what was known. */
+    @Test
+    fun whatStopsItBeforeTheHandOverChangesNothing() {
+        val failure = IOException("no route")
+        for(before in listOf(false, true)) {
+            val handOver = HandOver().apply { unclear = before }
+            runCatching { runBlocking { broadcastWithFixedFailure({ throw failure }, handOver, Notes(), "0200", "id") } }
+            assertEquals(before, handOver.unclear, "$failure")
+        }
     }
 }

@@ -125,6 +125,24 @@ class EsploraBackendTest {
         assertTrue(b.historyTruncated(script))
     }
 
+    /** A busy server is asked again: what it refuses then is not refused for sure, as the first request may have been taken. */
+    @Test fun aRefusalAfterARateLimitIsNotOne(): Unit = runBlocking {
+        for((status, body) in listOf(400 to "sendrawtransaction RPC error: {\"code\":-26,\"message\":\"min relay fee not met\"}", 404 to "not found")) {
+            for(limited in listOf(true, false)) {
+                var tries = 0
+                routes = { _, path, _ ->
+                    when(path) {
+                        "/blocks/tip/height" -> 200 to "5"
+                        "/tx" -> if(tries++ == 0 && limited) 429 to "Too Many Requests" else status to body
+                        else -> 404 to "not found"
+                    }
+                }
+                val b = EsploraBackend(base, params).also { it.connect() }
+                assertEquals(if(limited) 429 else status, assertFailsWith<BroadcastRefusedException> { b.broadcast("00") }.status)
+            }
+        }
+    }
+
     @Test fun alreadyKnownBroadcastReturnsTxid(): Unit = runBlocking {
         val rawTx = "0200000001" + "11".repeat(32) + "00000000" + "00" + "fdffffff" + "01" + "e803000000000000" + "0151" + "00000000"
         routes = { _, path, _ ->

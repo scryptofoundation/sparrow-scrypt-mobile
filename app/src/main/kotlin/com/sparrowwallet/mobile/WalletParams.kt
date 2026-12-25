@@ -6,6 +6,7 @@ import com.sparrowwallet.mobile.crypto.Coin
 import com.sparrowwallet.mobile.crypto.ElectrumSeed
 import com.sparrowwallet.mobile.crypto.HDKey
 import com.sparrowwallet.mobile.crypto.Network
+import com.sparrowwallet.mobile.crypto.Psbt
 import com.sparrowwallet.mobile.crypto.ScriptType
 import com.sparrowwallet.mobile.crypto.Scripts
 import com.sparrowwallet.mobile.crypto.SpendableInput
@@ -194,6 +195,22 @@ internal fun psbtMatchesPreview(previewInputs: List<String>, previewAmount: Long
 /** The outpoints a built transaction spends, for [SpendTiers.uncheckedIn]. */
 internal fun spentOutpoints(tx: Tx): List<String> = tx.inputs.map { "${it.prevTxid}:${it.vout}" }
 
+/** Said of a signed PSBT that is not the payment it was made for. */
+internal const val OTHER_PAYMENT = "This signed PSBT is not the payment shown here, so it was not sent. Sign the PSBT from this screen and try again."
+
+/** Whether [a] and [b] are the same transaction but for the signatures. */
+internal fun samePayment(a: Tx, b: Tx): Boolean =
+    a.version == b.version && a.locktime == b.locktime && a.inputs.size == b.inputs.size && a.outputs.size == b.outputs.size &&
+        a.inputs.zip(b.inputs).all { (x, y) -> x.prevTxid == y.prevTxid && x.vout == y.vout && x.sequence == y.sequence } &&
+        a.outputs.zip(b.outputs).all { (x, y) -> x.value == y.value && x.script.contentEquals(y.script) }
+
+/** The transaction of [unsigned] as signed elsewhere ([signedBase64]); refused with [OTHER_PAYMENT] when it is another one. */
+internal fun signedElsewhere(unsigned: WalletRepository.UnsignedSendPreview, signedBase64: String): Tx {
+    val signed = Psbt.parse(Psbt.fromBase64(signedBase64))
+    require(samePayment(Psbt.parse(Psbt.fromBase64(unsigned.psbtBase64)).tx, signed.tx)) { OTHER_PAYMENT }
+    return Psbt.finalize(signed).also { it.mwebExtension = unsigned.mwebBlob }
+}
+
 /**
  * A wallet's ready inputs by [CoinState], each tier largest first. Every coin-selecting send path builds from
  * [candidates], so a coin is spent freely only when its state is [CoinState.CLEAN].
@@ -223,8 +240,11 @@ internal class SpendTiers(clean: List<SpendableInput>, unchecked: List<Spendable
     /** The [selected] outpoints that are Unchecked coins, for the review's own check of them. */
     fun uncheckedOf(selected: List<String>): List<String> = selected.filter { it in uncheckedOutpoints }
 
+    /** The [selected] outpoints that are held coins the user included. */
+    fun heldOf(selected: List<String>): List<String> = selected.filter { it in heldOutpoints }
+
     /** How many of the [selected] outpoints are held coins the user included, for the review's note. */
-    fun heldIn(selected: List<String>): Int = selected.count { it in heldOutpoints }
+    fun heldIn(selected: List<String>): Int = heldOf(selected).size
 
     companion object {
         fun of(coins: List<Pair<SpendableInput, CoinState>>): SpendTiers = SpendTiers(

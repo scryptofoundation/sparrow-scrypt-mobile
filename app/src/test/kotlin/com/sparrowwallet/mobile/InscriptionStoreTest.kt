@@ -32,6 +32,42 @@ private class MemoryCipher : StoreCipher {
     }
 }
 
+/** The exception of a key that is gone for good. The unit tests' android.jar has it without a usable constructor. */
+private fun goneForGood(): Exception {
+    val unsafe = Class.forName("sun.misc.Unsafe")
+    val instance = unsafe.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+    return unsafe.getMethod("allocateInstance", Class::class.java)
+        .invoke(instance, Class.forName(InscriptionStore.KEY_PERMANENTLY_INVALIDATED)) as Exception
+}
+
+/** A cipher whose key is gone for good after [die], until [renew] makes another one (never, when [stays]). */
+internal class RenewableCipher(private val stays: Boolean = false) : StoreCipher {
+    private var cipher: StoreCipher = MemoryCipher()
+    private var gone: Exception? = null
+    var renewals = 0
+        private set
+
+    fun die() { gone = goneForGood() }
+
+    override fun seal(plain: ByteArray): ByteArray {
+        gone?.let { throw it }
+        return cipher.seal(plain)
+    }
+
+    override fun open(blob: ByteArray): ByteArray {
+        gone?.let { throw it }
+        return cipher.open(blob)
+    }
+
+    override fun renew() {
+        renewals++
+        if(!stays) {
+            cipher = MemoryCipher()
+            gone = null
+        }
+    }
+}
+
 class InscriptionStoreTest {
     private val txid = "ab".repeat(32)
 
@@ -275,6 +311,90 @@ class InscriptionStoreTest {
         assertEquals(emptyList(), dir.list()!!.toList(), "no temp file left behind")
     }
 
+    /** A key that is gone for good is renewed once. The results sealed with it, of every wallet, count as lost, never as none. */
+    @Test
+    fun aKeyThatIsGoneForGoodIsRenewedAndTheLossIsKept() {
+        val dir = java.nio.file.Files.createTempDirectory("insc").toFile()
+        val cipher = RenewableCipher()
+        val held = check(0, Verdict.INSCRIBED)
+        store(dir, cipher).save("w", mapOf(held.outpoint to held), marks = mapOf("$txid:7" to KeptMark(true, since = 1L)))
+        store(dir, cipher).save("other", mapOf(held.outpoint to held))
+        val sealed = File(dir, "w.bin").readBytes()
+        cipher.die()
+
+        val load = store(dir, cipher).loadOrSetAside("w")
+        assertFalse(load.unavailable)
+        assertTrue(load.file!!.lost)
+        assertTrue(load.file!!.checks.isEmpty())
+        assertEquals(1, cipher.renewals)
+        assertTrue(File(dir, "w.bin.unreadable").readBytes().contentEquals(sealed), "the old file is set aside")
+        assertTrue(store(dir, cipher).loadAll("w")!!.lost, "kept in the new file")
+
+        assertTrue(File(dir, "other.bin").exists(), "not touched before it is loaded")
+        val other = store(dir, cipher).loadOrSetAside("other")
+        assertFalse(other.unavailable)
+        assertTrue(other.file!!.lost)
+        assertEquals(1, cipher.renewals, "the new key is not renewed again")
+        assertTrue(store(dir, cipher).loadAll("w")!!.lost, "still readable")
+    }
+
+    @Test
+    fun aSaveRenewsAKeyThatIsGoneForGood() {
+        val dir = java.nio.file.Files.createTempDirectory("insc").toFile()
+        val cipher = RenewableCipher()
+        cipher.die()
+        val store = store(dir, cipher)
+        assertNull(store.loadOrSetAside("w").file)
+        assertEquals(0, cipher.renewals, "nothing to read or write yet")
+        store.save("w", mapOf(check(0).outpoint to check(0)))
+        assertEquals(1, cipher.renewals)
+        val file = store.loadAll("w")!!
+        assertEquals(setOf(check(0).outpoint), file.checks.keys)
+        assertFalse(file.lost, "nothing was lost")
+    }
+
+    /** One renewal for each load or save. When it does not help, the files stay as they are. */
+    @Test
+    fun aKeyThatStaysGoneIsRenewedOnceATry() {
+        val dir = java.nio.file.Files.createTempDirectory("insc").toFile()
+        val cipher = RenewableCipher(stays = true)
+        val store = store(dir, cipher)
+        store.save("w", mapOf(check(0).outpoint to check(0)))
+        val before = File(dir, "w.bin").readBytes()
+        cipher.die()
+        assertTrue(store.loadOrSetAside("w").unavailable)
+        assertEquals(1, cipher.renewals)
+        assertFailsWith<Exception> { store.save("w", mapOf(check(1).outpoint to check(1))) }
+        assertEquals(2, cipher.renewals)
+        assertTrue(File(dir, "w.bin").readBytes().contentEquals(before))
+        assertEquals(listOf("w.bin"), dir.list()!!.toList())
+    }
+
+    /** Any other error may pass: the key is kept and no file is touched. */
+    @Test
+    fun aKeyThatFailsJustNowIsNotRenewed() {
+        val errors = listOf(java.io.IOException("I/O error"), java.security.ProviderException("the keystore is busy"),
+            java.security.InvalidKeyException("not now"), java.security.UnrecoverableKeyException("not now"))
+        for(error in errors) {
+            val dir = java.nio.file.Files.createTempDirectory("insc").toFile()
+            val cipher = MemoryCipher()
+            val old = mapOf(check(0).outpoint to check(0))
+            store(dir, cipher).save("w", old)
+            val before = File(dir, "w.bin").readBytes()
+            var renewals = 0
+            val busy = store(dir, object : StoreCipher {
+                override fun seal(plain: ByteArray): ByteArray = throw error
+                override fun open(blob: ByteArray): ByteArray = throw error
+                override fun renew() { renewals++ }
+            })
+            assertTrue(busy.loadOrSetAside("w").unavailable, "$error")
+            assertFailsWith<Exception>("$error") { busy.save("w", emptyMap()) }
+            assertEquals(0, renewals, "$error")
+            assertTrue(File(dir, "w.bin").readBytes().contentEquals(before), "$error")
+            assertEquals(old, store(dir, cipher).load("w"), "$error")
+        }
+    }
+
     @Test
     fun fileIsNotPlaintext() {
         val (store, dir) = newStore()
@@ -301,7 +421,7 @@ class InscriptionStoreTest {
         store.save("Other", mapOf(check(0).outpoint to check(0)))
         val sync = SyncStore.cacheFile(filesDir, "My Wallet").apply { parentFile!!.mkdirs(); writeBytes(byteArrayOf(1)) }
         val otherSync = SyncStore.cacheFile(filesDir, "Other").apply { writeBytes(byteArrayOf(1)) }
-        deleteWalletCaches("My Wallet", store, sync)
+        deleteWalletCaches("My Wallet", store, SendMarkStore(File(sync.parentFile, "marks"), MemoryCipher()), sync)
         assertFalse(sync.exists())
         assertTrue(store.load("My Wallet").isEmpty())
         assertTrue(otherSync.exists())

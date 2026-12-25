@@ -21,7 +21,6 @@ import com.sparrowwallet.mobile.crypto.Scripts
 import com.sparrowwallet.mobile.crypto.SpendableInput
 import com.sparrowwallet.mobile.crypto.TxBuilder
 import com.sparrowwallet.mobile.crypto.UnknownCoinException
-import com.sparrowwallet.mobile.crypto.UnsignedBuild
 import com.sparrowwallet.mobile.crypto.XpubKey
 import com.sparrowwallet.mobile.crypto.hexToBytes
 import com.sparrowwallet.mobile.crypto.sha256
@@ -43,6 +42,7 @@ import com.sparrowwallet.mobile.storage.SparrowLink
 import com.sparrowwallet.mobile.storage.VaultData
 import com.sparrowwallet.mobile.storage.VaultException
 import com.sparrowwallet.mobile.storage.WalletVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
@@ -162,9 +162,9 @@ class WalletRepository(context: Context) {
     private fun deleteOneWallet(name: String) = synchronized(walletFilesLock) {
         //forget first: it stops a running check from writing the file back after it is deleted
         inscriptionChecker.forget(name)
-        deleteWalletCaches(safeName(name), inscriptionStore, SyncStore.cacheFile(appContext.filesDir, name))
+        deleteWalletCaches(safeName(name), inscriptionStore, sendMarks, SyncStore.cacheFile(appContext.filesDir, name))
         sessionTotals.remove(safeName(name))
-        sessionNames.values.removeAll { it == safeName(name) }
+        sessionNames.forget(safeName(name))
         pendingPsbts.drop(name)
         deleteWalletFiles(walletsDir, safeName(name))
     }
@@ -363,7 +363,7 @@ class WalletRepository(context: Context) {
     }
 
     /** Wallets opened to use this session, so a sync can record its total under the wallet's name. */
-    private val sessionNames = java.util.concurrent.ConcurrentHashMap<VaultData, String>()
+    private val sessionNames = SessionNames()
 
     /** Last synced balance per wallet name this session; never written to disk. */
     private val sessionTotals = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -375,6 +375,22 @@ class WalletRepository(context: Context) {
     }
 
     val syncStore by lazy { SyncStore(appContext) }
+
+    /** The payments that may have gone out, per wallet; one store for the whole process. */
+    private val sendMarks: SendMarkStore get() = sharedSendMarks(appContext)
+
+    /** The marks of the open [wallets], in one list. A wallet that is not open any more counts as not readable. */
+    suspend fun sendMarks(wallets: List<VaultData>): SendMarks = withContext(Dispatchers.IO) {
+        val each = wallets.map { data -> sessionNames[data]?.let { sendMarks.load(it) } ?: SendMarks(unreadable = true) }
+        SendMarks(each.flatMap { it.marks }, each.any { it.unreadable })
+    }
+
+    /** Forgets the [ended] marks of [wallets] that were shown. */
+    suspend fun forgetEnded(ended: List<SendMark>, wallets: List<VaultData>) = withContext(Dispatchers.IO) {
+        for(name in wallets.mapNotNull { sessionNames[it] }) {
+            runCatching { sendMarks.update(name) { marks -> marks.filter { it.end == null || it !in ended } } }
+        }
+    }
 
     /** The process's one inscription checker: Home and the background worker each build a repository, but share it. */
     private val inscriptionChecker: InscriptionChecker get() = sharedInscriptionChecker(appContext)
@@ -580,7 +596,7 @@ class WalletRepository(context: Context) {
         val history = data.mwebHistory.map { if(it.txid == txid) it.copy(label = clean) else it }
         val updated = data.copy(txLabels = labels, mwebHistory = history)
         rewriteVault(vaultFile(name), WalletVault.seal(updated, password))
-        sessionNames.remove(data)?.let { sessionNames[updated] = it }
+        sessionNames.keep(data, updated)
         return updated
     }
 
@@ -592,7 +608,7 @@ class WalletRepository(context: Context) {
         val history = data.mwebHistory.map { e -> labels[e.txid]?.let { e.copy(label = it.trim()) } ?: e }
         val updated = data.copy(txLabels = merged, mwebHistory = history)
         rewriteVault(vaultFile(name), WalletVault.seal(updated, password))
-        sessionNames.remove(data)?.let { sessionNames[updated] = it }
+        sessionNames.keep(data, updated)
         return updated
     }
 
@@ -887,6 +903,10 @@ class WalletRepository(context: Context) {
 
     /** Transactions never change, so the ones read to decide held coins are kept for the session. */
     private val carrierTxs = java.util.concurrent.ConcurrentHashMap<String, RawTx.Parsed>()
+
+    /** The transactions that made the coins of this session's payments, as read for them (see [signedSend]). */
+    private val coinTxs = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+
     /**
      * Send's indexer readers, one per coin, network, URL and proxy, opened only through [Indexers.open]; they keep the
      * answers for confirmed coins (see [IndexerReaders]). Cleared when the server or inscription settings change.
@@ -979,14 +999,25 @@ class WalletRepository(context: Context) {
         }
     }
 
+    private suspend fun settleMarks(data: VaultData, settle: (List<SendMark>) -> List<SendMark>) {
+        val name = sessionNames[data] ?: return
+        //marks that cannot be read or written now stay as they are
+        withContext(Dispatchers.IO) { runCatching { sendMarks.update(name, settle) } }
+    }
+
     suspend fun syncWallet(data: VaultData, account: HDKey, onProgress: (checked: Int) -> Unit = {}): WalletSnapshot =
         withBackend(coin(data), network(data)) {
-            WalletScanner(it, scriptType(data)).sync(account, watchReceiveTo = receiveShownTo(data), onProgress = onProgress)
+            val coins = sendMarks(listOf(data)).open.flatMapTo(HashSet()) { mark -> mark.coins }
+            WalletScanner(it, scriptType(data)).sync(account, watchReceiveTo = receiveShownTo(data), spendsOf = coins, onProgress = onProgress)
         }
+            .also { snapshot -> settleMarks(data) { SendMarks.settle(it, snapshot, SendMarks.settledDepth(coin(data))) } }
             .also { snapshotCache[data] = it; snapshotAt[data] = System.currentTimeMillis(); recordTotal(data, it.balance.total)
                 receiveIndexes.remember(accountHash(data), it.firstUnusedReceiveIndex) }
 
     // ---- Sending ----
+
+    /** An output of a built transaction, to know the payment again under another id. */
+    class PaidOutput(val scriptHex: String, val value: Long)
 
     /** A signed-but-not-broadcast spend, ready for the user to confirm. */
     data class SendPreview(
@@ -1003,8 +1034,20 @@ class WalletRepository(context: Context) {
         /** The coins it spends, as outpoints, so Sign externally can tell its PSBT spends the same ones. */
         val inputs: List<String> = emptyList(),
         /** Those of [inputs] not checked for inscriptions, which the review checks itself (see [ReviewCheck]). */
-        val uncheckedInputs: List<String> = emptyList()
+        val uncheckedInputs: List<String> = emptyList(),
+        /** Those of [inputs] that were held when it was built, which the user included knowingly. */
+        val heldInputs: List<String> = emptyList(),
+        /** The output that pays [toAddress]; for a peg-in the one that moves the coins into MWEB. */
+        val pays: PaidOutput? = null,
+        /** Whether it may have gone out already. */
+        val handOver: HandOver = HandOver()
     )
+
+    /** What the review says of a [preview] it keeps after a check ([ReviewCheck.kept]), from memory alone. */
+    internal suspend fun keptReview(data: VaultData, preview: SendPreview): String {
+        val snapshot = loadSendSnapshot(data)
+        return ReviewCheck.kept(preview, snapshot?.rows.orEmpty().values, snapshot?.marks.orEmpty().keys)
+    }
 
     /** Returns a user-facing error for an unusable destination address, or null if it's fine. */
     fun validateAddress(address: String, params: ChainParams): String? =
@@ -1035,12 +1078,11 @@ class WalletRepository(context: Context) {
             val feeRate = clampFeeRate(coin, client.feeRate(2))
             val (tiers, changeScript, tip) = collectSpendables(client, data, account, scriptType(data))
             //the tip the coins were listed at says which signature hash the chain takes (Luckycoin's chain id, see ChainSig)
-            val built = TxBuilder.build(tiers.candidates(includeHeld, sendMax, includeUnchecked = includeUnchecked), destScript,
-                amountLitoshis, feeRate, changeScript,
-                sendMax, params, keepOrder = true, chainTip = tip)
+            val built = signedSend({ it(client) }, coinTxs, tiers.candidates(includeHeld, sendMax, includeUnchecked = includeUnchecked),
+                destScript, amountLitoshis, feeRate, changeScript, sendMax, params, chainTip = tip)
             val spent = spentOutpoints(built.tx)
             SendPreview(toAddress, built.amount, built.fee, feeRate, built.tx.txid(), built.hex(), tiers.uncheckedIn(spent), tiers.heldIn(spent), spent,
-                tiers.uncheckedOf(spent))
+                tiers.uncheckedOf(spent), tiers.heldOf(spent), PaidOutput(destScript.toHex(), built.amount))
         }
     }
 
@@ -1081,7 +1123,14 @@ class WalletRepository(context: Context) {
         /** How many of the coins it spends have not been checked for inscriptions. */
         val unchecked: Int = 0,
         /** The coins it spends, as outpoints (see [psbtMatchesPreview]). */
-        val inputs: List<String> = emptyList()
+        val inputs: List<String> = emptyList(),
+        /** As [SendPreview.uncheckedInputs] and [SendPreview.heldInputs]. */
+        val uncheckedInputs: List<String> = emptyList(),
+        val heldInputs: List<String> = emptyList(),
+        /** As [SendPreview.pays]. */
+        val pays: PaidOutput? = null,
+        /** That of the preview it was made of, which spends the same coins. */
+        val handOver: HandOver = HandOver()
     )
 
     /**
@@ -1091,13 +1140,13 @@ class WalletRepository(context: Context) {
      * externally signed anywhere yet.
      */
     suspend fun prepareSendPsbt(
-        data: VaultData, account: HDKey, toAddress: String, amountLitoshis: Long, sendMax: Boolean, includeHeld: Boolean = false,
-        includeUnchecked: Boolean = false
+        data: VaultData, account: HDKey, toAddress: String, amountLitoshis: Long, sendMax: Boolean, includeHeld: Boolean,
+        includeUnchecked: Boolean, handOver: HandOver
     ): UnsignedSendPreview {
         val net = network(data)
         val coin = coin(data)
         if(coin == Coin.LITECOIN && isMwebAddress(toAddress, net)) {
-            return preparePegInPsbt(data, account, toAddress, amountLitoshis, sendMax, includeUnchecked)
+            return preparePegInPsbt(data, account, toAddress, amountLitoshis, sendMax, includeUnchecked, handOver)
         }
         require(externalSigningSupported(coin, net, data.scriptType)) {
             "Signing on another device is not available for this wallet"
@@ -1120,20 +1169,10 @@ class WalletRepository(context: Context) {
                     SpendableInput(it.utxo.txHash, it.utxo.txPos.toLong(), it.utxo.value, key, scriptType) to states.state(it)
                 })
             val changeKey = account.deriveChild(1).deriveChild(scan.nextChangeIndex.toLong())
-            val selected = TxBuilder.buildUnsigned(
-                tiers.candidates(includeHeld, sendMax, includeUnchecked = includeUnchecked), destScript, amountLitoshis, feeRate,
-                Scripts.outputScript(changeKey.pubKey, scriptType), sendMax, params, keepOrder = true
-            )
-            //every chosen coin carries the transaction that made it: Legacy signers need it, and a
-            //signer checks a multi-input fee against it (rawTransaction verifies each one's txid).
-            //Taproot inputs skip it: the signature commits to the witness utxo, Psbt.create drops it
-            val prevTxs = HashMap<String, ByteArray>()
-            val withPrevTxs = selected.inputs.map {
-                SpendableInput(it.txid, it.vout, it.value, it.key, it.scriptType,
-                    if(it.scriptType == ScriptType.P2TR) null
-                        else prevTxs.getOrPut(it.txid) { client.rawTransaction(it.txid) })
-            }
-            val unsigned = UnsignedBuild(selected.tx, withPrevTxs, selected.amount, selected.fee, selected.change, selected.coin)
+            //every chosen coin is compared with the transaction that made it and carries it: Legacy signers need it, and a
+            //signer checks a multi-input fee against it. A Taproot signature commits to the witness utxo, Psbt.create drops it
+            val unsigned = unsignedSend({ it(client) }, coinTxs, tiers.candidates(includeHeld, sendMax, includeUnchecked = includeUnchecked),
+                destScript, amountLitoshis, feeRate, Scripts.outputScript(changeKey.pubKey, scriptType), sendMax, params)
             val psbt = Psbt.create(
                 unsigned, masterKey(data).fingerprint,
                 pathFor = { pathByKey.getValue(it.key) },
@@ -1143,14 +1182,17 @@ class WalletRepository(context: Context) {
             )
             UnsignedSendPreview(toAddress, unsigned.amount, unsigned.fee, unsigned.paidFeeRate,
                 unsigned.tx.txid().takeIf { txidKnownBeforeSigning(data.scriptType) }, Psbt.toBase64(psbt),
-                unchecked = tiers.uncheckedIn(selected.inputs.map { outpoint(it) }), inputs = selected.inputs.map { outpoint(it) })
+                unchecked = tiers.uncheckedIn(unsigned.inputs.map { outpoint(it) }), inputs = unsigned.inputs.map { outpoint(it) },
+                uncheckedInputs = tiers.uncheckedOf(unsigned.inputs.map { outpoint(it) }), heldInputs = tiers.heldOf(unsigned.inputs.map { outpoint(it) }),
+                pays = PaidOutput(destScript.toHex(), unsigned.amount), handOver = handOver)
         }
     }
 
     /** Peg-in as a PSBT: mwebd builds/signs the MWEB side; the public inputs go out for
      *  external signing; the blob stays in [UnsignedSendPreview.mwebBlob] until finalize. */
     private suspend fun preparePegInPsbt(
-        data: VaultData, account: HDKey, toAddress: String, amountLitoshis: Long, sendMax: Boolean, includeUnchecked: Boolean
+        data: VaultData, account: HDKey, toAddress: String, amountLitoshis: Long, sendMax: Boolean, includeUnchecked: Boolean,
+        handOver: HandOver
     ): UnsignedSendPreview {
         val net = network(data)
         val program = Bech32.decodeWitness(toAddress.trim()).program
@@ -1200,9 +1242,8 @@ class WalletRepository(context: Context) {
             }
             val template = service.createPegIn(
                 mwebScanSecret(data), mwebSpendSecret(data), program, amount, feeRate * 1000)
-            val unsigned = TxBuilder.buildUnsigned(
-                candidates, template.peginScript, template.peginValue, effectiveRate, changeScript, sendMax,
-                ChainParams.of(Coin.LITECOIN, net), keepOrder = true)
+            val unsigned = unsignedSend({ withBackend(Coin.LITECOIN, net, it) }, coinTxs, candidates, template.peginScript,
+                template.peginValue, effectiveRate, changeScript, sendMax, ChainParams.of(Coin.LITECOIN, net))
             if(sendMax) {
                 require(unsigned.tx.outputs[0].value == template.peginValue) {
                     "Peg-in max calculation mismatch. Enter a specific amount instead"
@@ -1222,7 +1263,9 @@ class WalletRepository(context: Context) {
                 )
                 return UnsignedSendPreview(toAddress, amount, unsigned.fee + mwebFee, feeRate,
                     unsigned.tx.txid(), Psbt.toBase64(psbt), template.mwebBlob,
-                    unchecked = tiers.uncheckedIn(unsigned.inputs.map { outpoint(it) }), inputs = unsigned.inputs.map { outpoint(it) })
+                    unchecked = tiers.uncheckedIn(unsigned.inputs.map { outpoint(it) }), inputs = unsigned.inputs.map { outpoint(it) },
+                    uncheckedInputs = tiers.uncheckedOf(unsigned.inputs.map { outpoint(it) }),
+                    pays = PaidOutput(template.peginScript.toHex(), template.peginValue), handOver = handOver)
             }
             effectiveRate += (requiredFee - (unsigned.fee + mwebFee) + canonicalVsize - 1) / canonicalVsize
         }
@@ -1257,21 +1300,40 @@ class WalletRepository(context: Context) {
             (if(hardened) it.dropLast(1) else it).toLong() + if(hardened) 0x80000000L else 0L
         }
 
-    /** Finalizes an externally signed PSBT (base64) and broadcasts it; returns the txid.
-     *  [mwebBlob] re-attaches a peg-in's MWEB extension that never left the phone. */
-    suspend fun finalizeAndBroadcast(coin: Coin, network: Network, psbtBase64: String, mwebBlob: ByteArray? = null): String {
-        val tx = Psbt.finalize(Psbt.parse(Psbt.fromBase64(psbtBase64)))
-        tx.mwebExtension = mwebBlob
-        return broadcast(coin, network, tx.serialize().toHex())
+    /** Finalizes [unsigned] as signed elsewhere ([psbtBase64]) and broadcasts it as [broadcast] does; returns the txid.
+     *  A peg-in's MWEB extension, which never left the phone, is attached again. Another payment than [unsigned] is refused. */
+    suspend fun finalizeAndBroadcast(data: VaultData, unsigned: UnsignedSendPreview, psbtBase64: String): String {
+        val tx = signedElsewhere(unsigned, psbtBase64)
+        return broadcastNoted(data, markOf(tx.txid(), unsigned.toAddress, unsigned.amount, spentOutpoints(tx), unsigned.pays),
+            unsigned.handOver, tx.serialize().toHex(), unsigned.uncheckedInputs, unsigned.heldInputs, psbt = true)
     }
 
     /**
-     * Broadcasts a previously prepared transaction; returns the txid the server accepted. A failure, of the connect as
-     * of the broadcast, is a [BroadcastFailedException]: its message is one of the app's own sentences
-     * ([BroadcastFailure]), never the server's text, so the Send and PSBT screens can show it as it is.
+     * Broadcasts the send [preview] of the wallet [data]; returns the txid the server accepted. It is noted as a payment
+     * that may have gone out before a server gets it (see [handOn]). A failure, of the connect as of the broadcast, is a
+     * [BroadcastFailedException]: its message is one of the app's own sentences ([BroadcastFailure]), never the server's
+     * text, so the Send and PSBT screens can show it as it is.
      */
-    suspend fun broadcast(coin: Coin, network: Network, txHex: String): String =
-        broadcastWithFixedFailure({ block -> withBackend(coin, network, block) }, txHex)
+    suspend fun broadcast(data: VaultData, preview: SendPreview): String =
+        broadcastNoted(data, markOf(preview.txid, preview.toAddress, preview.amount, preview.inputs, preview.pays), preview.handOver, preview.txHex,
+            preview.uncheckedInputs, preview.heldInputs, psbt = false)
+
+    private fun markOf(id: String, toAddress: String, amount: Long, coins: List<String>, pays: PaidOutput?) =
+        SendMark(id, toAddress, amount, System.currentTimeMillis(), coins, pays?.scriptHex, pays?.value ?: 0)
+
+    /** [psbt]: signed on another device, which may have sent it already ([ReviewCheck.psbtStop]). */
+    private suspend fun broadcastNoted(data: VaultData, mark: SendMark, handOver: HandOver, txHex: String,
+                                       unchecked: List<String>, held: List<String>, psbt: Boolean): String {
+        handOver.markIds.add(mark.id)
+        return broadcastWithFixedFailure({ block -> withBackend(coin(data), network(data), block) }, handOver,
+            StoredSend(sendMarks, { sessionNames[data] }, mark), txHex, mark.id) {
+            if(ChainRules.covers(coin(data))) {
+                val snapshot = try { loadSendSnapshot(data) } catch(e: CancellationException) { throw e } catch(e: Exception) { null }
+                ReviewCheck.stop(mark.coins, unchecked, held, snapshot, handOver.unclear)
+                    ?.let { throw BroadcastFailedException(null, if(psbt) ReviewCheck.psbtStop(it) else it) }
+            }
+        }
+    }
 
     /** Current fee rate in the coin's sats (lits) per vbyte, for up-front estimates on the send screens. */
     suspend fun currentFeeRate(coin: Coin, network: Network): Long =
@@ -1352,8 +1414,15 @@ class WalletRepository(context: Context) {
     /** Scans for this wallet's MWEB coins and their spent state, plus sync status. */
     suspend fun mwebSync(data: VaultData): MwebdService.MwebSnapshot {
         val scanSecret = masterKey(data).derivePath("${mwebAccountPath(data)}/0'").privKey
-        return mwebd(data).snapshot(scanSecret, mwebBirthHeight(data))
+        val service = mwebd(data)
+        return service.snapshot(scanSecret, mwebBirthHeight(data))
             .also {
+                val answerable = SendMarks.answerable(sendMarks(listOf(data)).open, it)
+                if(answerable.isNotEmpty()) {
+                    //no answer settles nothing, and does not keep the balance from the screen
+                    val spent = try { service.notUnspent(answerable.flatMap { mark -> mark.coins }) } catch(e: io.grpc.StatusRuntimeException) { emptySet() }
+                    settleMarks(data) { marks -> SendMarks.settlePrivate(marks, answerable, spent) }
+                }
                 mwebSnapshotCache[data] = it; mwebSnapshotAt[data] = System.currentTimeMillis()
                 recordTotal(data, it.confirmed + it.unconfirmed)
             }
@@ -1376,7 +1445,13 @@ class WalletRepository(context: Context) {
         val amount: Long,
         val fee: Long,
         val pegOut: Boolean,
-        val rawTx: ByteArray
+        val rawTx: ByteArray,
+        /** The output ids of the coins it spends. */
+        val inputs: List<String>,
+        /** How far the daemon had read the chain when it was built (see [SendMarks.answerable]). */
+        val builtAt: Int,
+        /** Whether it may have gone out already. */
+        val handOver: HandOver = HandOver()
     )
 
     /**
@@ -1457,17 +1532,21 @@ class WalletRepository(context: Context) {
         }
 
         val result = service.create(scanSecret, mwebSpendSecret(data), selected, outputs, feeRatePerKb)
-        return MwebSendPreview(toAddress, amount, fee, pegOut, result.rawTx)
+        return MwebSendPreview(toAddress, amount, fee, pegOut, result.rawTx, selected.map { it.outputIdHex }, snapshot.status.blockHeaderHeight)
     }
 
     /**
-     * Broadcasts a private (MWEB) send through the phone's own daemon. A failure, of starting the daemon as of the
-     * broadcast, is a [BroadcastFailedException] with one of the app's own sentences, as [broadcast]'s is.
+     * Broadcasts the private (MWEB) send [preview] of the wallet [data] through the phone's own daemon, noted first as
+     * [broadcast] does. A failure, of starting the daemon as of the broadcast, is a [BroadcastFailedException] with one of
+     * the app's own sentences.
      */
-    suspend fun broadcastMweb(data: VaultData, rawTx: ByteArray): String = fixedBroadcastFailure { handedOver ->
-        val service = mwebd(data)
-        handedOver()
-        service.broadcastRaw(rawTx)
+    suspend fun broadcastMweb(data: VaultData, preview: MwebSendPreview): String {
+        val mark = SendMark(sha256(preview.rawTx).toHex(), preview.toAddress, preview.amount, System.currentTimeMillis(), preview.inputs,
+            privateFrom = preview.builtAt)
+        preview.handOver.markIds.add(mark.id)
+        return broadcastPrivate(preview.handOver, StoredSend(sendMarks, { sessionNames[data] }, mark), { mwebd(data) }) {
+            it.broadcastRaw(preview.rawTx)
+        }
     }
 
     /**
@@ -1523,8 +1602,8 @@ class WalletRepository(context: Context) {
                 mwebScanSecret(data), mwebSpendSecret(data), program, amount, feeRate * 1000
             )
             //a peg-in is Litecoin's, which signs with no chain id whatever its tip
-            val built = TxBuilder.build(candidates, template.peginScript, template.peginValue,
-                effectiveRate, changeScript, sendMax, ChainParams.of(Coin.LITECOIN, net), keepOrder = true, chainTip = null)
+            val built = signedSend({ withBackend(Coin.LITECOIN, net, it) }, coinTxs, candidates, template.peginScript, template.peginValue,
+                effectiveRate, changeScript, sendMax, ChainParams.of(Coin.LITECOIN, net), chainTip = null)
             if(sendMax) {
                 require(built.tx.outputs[0].value == template.peginValue) {
                     "Peg-in max calculation mismatch. Enter a specific amount instead"
@@ -1543,7 +1622,8 @@ class WalletRepository(context: Context) {
                     built.fee + mwebFee, // public fee (incl HogEx allowance) + mweb fee
                     feeRate, built.tx.txid(), built.hex(),
                     unchecked = tiers.uncheckedIn(spentOutpoints(built.tx)), inputs = spentOutpoints(built.tx),
-                    uncheckedInputs = tiers.uncheckedOf(spentOutpoints(built.tx))
+                    uncheckedInputs = tiers.uncheckedOf(spentOutpoints(built.tx)),
+                    pays = PaidOutput(template.peginScript.toHex(), template.peginValue)
                 )
             }
             val shortfall = requiredFee - (built.fee + mwebFee)
@@ -1566,6 +1646,15 @@ private fun sharedAccessKeys(context: Context): AccessKeyStore =
             accessKeysInstance = store
             com.sparrowwallet.mobile.electrum.StackAccessKeys.use(store::get)
         }
+    }
+
+private val sendMarksLock = Any()
+@Volatile private var sendMarksInstance: SendMarkStore? = null
+
+/** The one [SendMarkStore] of the process: two would not see each other's writes in order. */
+private fun sharedSendMarks(context: Context): SendMarkStore =
+    sendMarksInstance ?: synchronized(sendMarksLock) {
+        sendMarksInstance ?: SendMarkStore(File(context.filesDir, "sendmarks"), KeystoreCipher(SendMarkStore.KEY_ALIAS)).also { sendMarksInstance = it }
     }
 
 private val inscriptionCheckerLock = Any()

@@ -13,7 +13,37 @@ class SpendableInput(
     val key: HDKey,
     val scriptType: ScriptType,
     val prevTx: ByteArray? = null
-)
+) {
+    /**
+     * Compares the coin with [prevTx], the transaction that made it: its txid, the output number, the amount, and the
+     * script, which must be the one [key] is paid at under [scriptType]. Throws [UnprovenCoinException] when anything
+     * differs or [prevTx] is missing. This holds for every script type.
+     */
+    fun requireProven() {
+        val raw = prevTx ?: throw UnprovenCoinException(this, "its transaction is missing")
+        val tx = try {
+            RawTx.parse(raw)
+        } catch(e: Exception) {
+            throw UnprovenCoinException(this, "its transaction cannot be read")
+        }
+        if(!tx.txid.equals(txid, ignoreCase = true)) {
+            throw UnprovenCoinException(this, "its transaction has another id")
+        }
+        if(vout < 0 || vout >= tx.outputs.size) {
+            throw UnprovenCoinException(this, "its transaction has no such output")
+        }
+        val output = tx.outputs[vout.toInt()]
+        if(output.value != value) {
+            throw UnprovenCoinException(this, "its transaction has another amount")
+        }
+        if(!output.script.contentEquals(Scripts.outputScript(key.pubKey, scriptType))) {
+            throw UnprovenCoinException(this, "its transaction has another script")
+        }
+    }
+}
+
+/** A coin that is not what the transaction that made it says (see [SpendableInput.requireProven]); it names the coin. */
+class UnprovenCoinException(coin: SpendableInput, reason: String) : IllegalArgumentException("Coin ${coin.txid}:${coin.vout}: $reason")
 
 class BuiltTx(val tx: Tx, val amount: Long, val fee: Long, val change: Long) {
     val vsize: Int get() {
@@ -40,6 +70,10 @@ class UnsignedBuild(
      */
     val paidFeeRate: Long
         get() = fee / TxBuilder.estimateVsize(inputs.map { it.scriptType }, tx.outputs.map { it.script.size })
+
+    /** The same build with each coin's transaction as [prevTx] gives it. */
+    fun withPrevTxs(prevTx: (SpendableInput) -> ByteArray?): UnsignedBuild =
+        UnsignedBuild(tx, inputs.map { SpendableInput(it.txid, it.vout, it.value, it.key, it.scriptType, prevTx(it)) }, amount, fee, change, coin)
 }
 
 /**
@@ -54,7 +88,8 @@ object TxBuilder {
     const val DUST_LIMIT = 546L
 
     /**
-     * Selects, assembles and signs. [chainTip] is the tip of the chain the transaction is meant for, as the wallet's
+     * Selects, assembles and signs without comparing the coins with their transactions: for tests. The app signs with
+     * [signProven]. [chainTip] is the tip of the chain the transaction is meant for, as the wallet's
      * own server gave it (null: not known); with [params] it says which signature hash the chain takes
      * ([ChainSig.of]). The caller always says it.
      */
@@ -70,6 +105,21 @@ object TxBuilder {
         chainTip: Long?
     ): BuiltTx {
         val unsigned = buildUnsigned(candidates, destScript, amount, feeRatePerVb, changeScript, sendMax, params, keepOrder)
+        return sign(unsigned, ChainSig.of(params, chainTip))
+    }
+
+    /**
+     * Signs [unsigned] once every one of its coins is proven by the transaction that made it
+     * ([SpendableInput.requireProven]); before that no input is signed. The transaction must spend exactly those coins,
+     * and its fee must be what they hold less what it pays. [chainTip] as for [build].
+     */
+    fun signProven(unsigned: UnsignedBuild, params: ChainParams, chainTip: Long?): BuiltTx {
+        val inputs = unsigned.inputs
+        require(inputs.isNotEmpty() && unsigned.coin == params.coin) { "Not a transaction of ${params.coin.displayName}" }
+        require(inputs.all { it.scriptType == inputs[0].scriptType }) { "All inputs must share the wallet's script type" }
+        require(unsigned.tx.inputs.map { it.prevTxid to it.vout } == inputs.map { it.txid to it.vout }) { "The transaction spends other coins" }
+        inputs.forEach { it.requireProven() }
+        require(inputs.sumOf { it.value } - unsigned.tx.outputs.sumOf { it.value } == unsigned.fee) { "The fee is not what the coins leave" }
         return sign(unsigned, ChainSig.of(params, chainTip))
     }
 

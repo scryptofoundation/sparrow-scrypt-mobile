@@ -294,8 +294,9 @@ class EsploraBackend(
     }
 
     override suspend fun broadcast(txHex: String): String {
-        val r = withRateLimit { http.post("/tx", txHex) }
-        if(r.status == 404 || r.status == 405) {
+        var asked = 0
+        val r = withRateLimit { asked++; http.post("/tx", txHex) }
+        if(asked == 1 && (r.status == 404 || r.status == 405)) {
             throw BroadcastRefusedException(r.status, "The server at ${http.url} does not accept transaction broadcasts.")
         }
         if(r.status != 200) {
@@ -304,7 +305,8 @@ class EsploraBackend(
             if(ALREADY.any { lower.contains(it) }) {
                 return RawTx.parse(txHex.hexToBytes()).txid
             }
-            throw BroadcastRefusedException(r.status, reason.ifEmpty { "Broadcast refused (HTTP ${r.status})" })
+            //the transaction was sent more than once: the last answer does not say that the server did not take it before
+            throw BroadcastRefusedException(if(asked > 1) 429 else r.status, reason.ifEmpty { "Broadcast refused (HTTP ${r.status})" })
         }
         return r.body.trim().trim('"')
     }

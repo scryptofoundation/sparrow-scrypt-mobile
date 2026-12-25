@@ -33,5 +33,10 @@ data class WalletSnapshot(
     val history: List<TxSummary>,
     val firstUnusedReceiveIndex: Int,
     /** The addresses this sync found used, so Send can ask for coins on those alone; null when not known. */
-    val used: UsedAddresses? = null
+    val used: UsedAddresses? = null,
+    /** The transactions of the history that spend one of the coins the sync was asked to look for. */
+    val spends: List<WalletSpend> = emptyList()
 )
+
+/** A transaction that spends [coins] (outpoints) of the wallet. [height] <= 0 means unconfirmed. */
+data class WalletSpend(val txid: String, val height: Int, val coins: List<String>, val outputs: List<TxOut>, val confirmations: Int)

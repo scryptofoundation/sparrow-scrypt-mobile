@@ -174,6 +174,17 @@ class WalletScannerTest {
         assertEquals(1, backend.txRequests.count { it == "fund" }) // fetched once as history, never as a prev tx
     }
 
+    @Test fun aSyncTellsWhatSpentTheCoinsItIsAskedFor(): Unit = runBlocking {
+        val account = master.derivePath("m/84'/2'/0'")
+        for(withPrevouts in listOf(false, true)) {
+            val backend = FakeBackend()
+            fundAndSpend(backend, account, ScriptType.P2WPKH, withPrevouts)
+            val spend = WalletScanner(backend).sync(account, spendsOf = setOf("FUND:0", "other:1")).spends.single()
+            assertEquals(WalletSpend("spend", 11, listOf("fund:0"), backend.txs.getValue("spend").outputs, backend.txs.getValue("spend").confirmations), spend)
+            assertEquals(emptyList(), WalletScanner(backend).sync(account).spends, "not asked for")
+        }
+    }
+
     @Test fun p2pkhWalletScansLegacyScripts(): Unit = runBlocking {
         val account = master.derivePath("m/44'/3'/0'")
         val backend = FakeBackend()

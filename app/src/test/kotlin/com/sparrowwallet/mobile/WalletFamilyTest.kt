@@ -2,6 +2,7 @@ package com.sparrowwallet.mobile
 
 import com.sparrowwallet.mobile.crypto.Coin
 import com.sparrowwallet.mobile.crypto.Network
+import com.sparrowwallet.mobile.storage.SparrowLink
 import com.sparrowwallet.mobile.storage.VaultData
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -326,6 +327,23 @@ class WalletFamilyTest {
         val updated = mapOf("Main" to labelled, "Main Taproot" to labelled)
         assertEquals(onTaproot.withData(mapOf("Main Taproot" to labelled)), afterLabelSync(onTaproot, updated))
         assertEquals(onPublic.withData(mapOf("Main" to labelled)), afterLabelSync(onPublic, updated))
+        // Back from the result goes to the same Home as its button
+        val sync = Screen.LabelSync(onPublic, SparrowLink.Pairing("labels", listOf("192.0.2.1"), 1, ByteArray(32)))
+        assertEquals(afterLabelSync(onPublic, updated), backTarget(labelsSynced(sync, updated)))
+    }
+
+    /** A screen left while the labels were being synced still holds the vault from before, and can go on with it. */
+    @Test
+    fun aWalletStaysOpenUnderItsVaultFromBeforeALabelChange() {
+        val names = SessionNames()
+        val labelled = vault("P2WPKH", label = "rent")
+        names[pub.data] = "Main"
+        names.keep(pub.data, labelled)
+        assertEquals(listOf<String?>("Main", "Main"), listOf(names[pub.data], names[labelled]))
+        names.keep(vault("P2TR", label = "not open"), vault("P2TR"))
+        assertEquals(null, names[vault("P2TR")])
+        names.forget("Main")
+        assertEquals(listOf<String?>(null, null), listOf(names[pub.data], names[labelled]))
     }
 
     @Test
